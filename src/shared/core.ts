@@ -173,6 +173,7 @@ export function normalizeSettings(value: Partial<Settings>): Settings {
   const settings: Settings = {
     connectionMode, provider, bridgeToken: value.bridgeToken ?? DEFAULT_SETTINGS.bridgeToken,
     model: value.model ?? PROVIDER_MODELS[provider], mode: value.mode ?? DEFAULT_SETTINGS.mode,
+    submitBestGuess: value.submitBestGuess === true,
     requestLimit: value.requestLimit ?? DEFAULT_SETTINGS.requestLimit,
     captureImages: value.captureImages ?? DEFAULT_SETTINGS.captureImages,
     backgroundMode: value.backgroundMode ?? DEFAULT_SETTINGS.backgroundMode,

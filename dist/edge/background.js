@@ -22,6 +22,7 @@
     bridgeToken: "",
     model: PROVIDER_MODELS.nvidia,
     mode: "suggest",
+    submitBestGuess: false,
     requestLimit: 25,
     captureImages: true,
     backgroundMode: false,
@@ -203,6 +204,7 @@
       bridgeToken: value.bridgeToken ?? DEFAULT_SETTINGS.bridgeToken,
       model: value.model ?? PROVIDER_MODELS[provider],
       mode: value.mode ?? DEFAULT_SETTINGS.mode,
+      submitBestGuess: value.submitBestGuess === true,
       requestLimit: value.requestLimit ?? DEFAULT_SETTINGS.requestLimit,
       captureImages: value.captureImages ?? DEFAULT_SETTINGS.captureImages,
       backgroundMode: value.backgroundMode ?? DEFAULT_SETTINGS.backgroundMode,
@@ -287,17 +289,19 @@
 
   // src/shared/schedules.ts
   function scheduleUrl(value) {
-    if (typeof value !== "string" || value.length > 2048) throw new Error("Enter a Wooclap participant link.");
+    if (typeof value !== "string" || value.length > 2048) throw new Error("Enter a Wooclap event code or participant link.");
+    const entry = value.trim();
+    const address = /^[a-z\d_-]+$/i.test(entry) ? `https://app.wooclap.com/${entry}` : entry;
     let url2;
     try {
-      url2 = new URL(value);
+      url2 = new URL(address);
     } catch {
-      throw new Error("Enter a full HTTPS Wooclap link.");
+      throw new Error("Enter an event code or a full HTTPS Wooclap participant link.");
     }
     if (url2.protocol !== "https:" || url2.username || url2.password || url2.port || !(url2.hostname === "wooclap.com" || url2.hostname.endsWith(".wooclap.com"))) {
-      throw new Error("Use an HTTPS link on wooclap.com without embedded credentials or a custom port.");
+      throw new Error("Use an event code or an HTTPS link on wooclap.com without embedded credentials or a custom port.");
     }
-    if (!eventKeyForUrl(url2.href)) throw new Error("Use a Wooclap participant event link, such as https://app.wooclap.com/ABCDEF.");
+    if (!eventKeyForUrl(url2.href)) throw new Error("Use a valid event code or participant link, such as ABCDEF or https://app.wooclap.com/ABCDEF.");
     return url2.href;
   }
   function sameScheduledEvent(first, second) {
@@ -38733,6 +38737,11 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
   function isCurrent(expectedRun, expectedGeneration) {
     return state.running && runId === expectedRun && generation === expectedGeneration && (state.endsAt === void 0 || Date.now() < state.endsAt);
   }
+  function bestGuess(question, answer) {
+    if (state.mode !== "auto" || !state.submitBestGuess || !answer.needsReview) return null;
+    const candidate = { ...answer, needsReview: false };
+    return validateAnswerPayload(question, candidate) ? null : candidate;
+  }
   async function capture(rect, tabId) {
     const captureRun = runId, captureGeneration = generation;
     const tab = await monitoredTab(tabId);
@@ -38804,6 +38813,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
         backgroundMode,
         scheduleId: scheduled?.id,
         endsAt: scheduled?.endsAt,
+        submitBestGuess: settings.submitBestGuess,
         connectionMode: health.connectionMode,
         bridgeMode: health.demo ? "demo" : health.provider ?? settings.provider,
         model: health.connectionMode === "hosted" ? health.model : settings.model
@@ -38903,8 +38913,11 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
     if (ledger.has(key)) {
       const cached2 = answerCache[key];
       if (cached2) {
-        await update(cached2.answer.needsReview ? "review" : "suggestion", "Restored the answer for this question without another AI request.", { pending: cached2 });
-        if (!cached2.answer.needsReview && cached2.question.application !== "preview" && state.mode === "auto" && isCurrent(expectedRun, expectedGeneration)) await applyPending();
+        const guess = bestGuess(cached2.question, cached2.answer);
+        const restored = guess ? { ...cached2, answer: guess } : cached2;
+        if (guess) answerCache[key] = restored;
+        await update(restored.answer.needsReview ? "review" : "suggestion", guess ? "The AI requested review. Submitting its best complete answer because best-guess submission is enabled." : "Restored the answer for this question without another AI request.", { pending: restored });
+        if (!restored.answer.needsReview && restored.question.application !== "preview" && state.mode === "auto" && isCurrent(expectedRun, expectedGeneration)) await applyPending();
       } else await update("review", "This question was already requested or submitted. Waiting for the next question to avoid a duplicate.");
       return;
     }
@@ -38923,7 +38936,20 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       if (question.imageKeys.length && settings.connectionMode !== "demo") {
         if (!settings.captureImages) throw new Error("This question needs its image. Enable image capture in Settings.");
         if (!observation.rect) throw new Error("Could not locate all question images. Review this question manually.");
-        screenshot = await capture(observation.rect, solvingTabId);
+        let expansion = {};
+        try {
+          expansion = await chrome.tabs.sendMessage(solvingTabId, {
+            type: "PREPARE_IMAGE_CAPTURE",
+            runId: expectedRun,
+            documentKey,
+            occurrence,
+            fingerprint: fp
+          }).catch(() => ({}));
+          const screenshotRect = expansion.rect ?? observation.rect;
+          screenshot = await capture(screenshotRect, solvingTabId);
+        } finally {
+          if (expansion.id) await chrome.tabs.sendMessage(solvingTabId, { type: "RESTORE_IMAGE_CAPTURE", id: expansion.id }).catch(() => void 0);
+        }
       }
       const latest = await readCurrent();
       if (!isCurrent(expectedRun, expectedGeneration) || latest.documentKey !== documentKey || latest.occurrence !== occurrence || !latest.observation.question || fingerprint(latest.observation.question) !== fp) return;
@@ -38958,7 +38984,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       if (response.demo && question.source !== "practice") throw new Error("A demo answer cannot be used on Wooclap.");
       state.lastResponse = { connectionMode: transport, provider: response.demo ? void 0 : response.provider ?? provider, model: response.model, usage: response.usage, elapsedMs: Date.now() - requestStarted, demo: response.demo };
       const issue2 = validateAnswer(question, response.answer);
-      const pending = {
+      let pending = {
         question,
         answer: response.answer,
         fingerprint: fp,
@@ -38967,6 +38993,14 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
         ...observation.inputSignature !== void 0 ? { inputSignature: observation.inputSignature } : {}
       };
       if (issue2) {
+        const guess = bestGuess(question, response.answer);
+        if (guess) {
+          pending = { ...pending, answer: guess };
+          answerCache[key] = pending;
+          await update("suggestion", "The AI requested review. Submitting its best complete answer because best-guess submission is enabled.", { pending });
+          if (question.application !== "preview" && isCurrent(expectedRun, expectedGeneration)) await applyPending();
+          return;
+        }
         if (response.answer.needsReview) answerCache[key] = pending;
         await update("review", issue2, { pending: response.answer.needsReview ? pending : null });
         return;

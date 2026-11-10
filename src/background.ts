@@ -185,6 +185,14 @@ function isCurrent(expectedRun: string, expectedGeneration: number): boolean {
     && (state.endsAt === undefined || Date.now() < state.endsAt);
 }
 
+function bestGuess(question: NonNullable<Observation['question']>, answer: PendingAnswer['answer']): PendingAnswer['answer'] | null {
+  if (state.mode !== 'auto' || !state.submitBestGuess || !answer.needsReview) return null;
+  const candidate = { ...answer, needsReview: false };
+  // Clear only the AI's review flag. Required fields, valid IDs, bounds,
+  // cardinality, and all question-specific answer rules remain enforced.
+  return validateAnswerPayload(question, candidate) ? null : candidate;
+}
+
 async function capture(rect: CaptureRect, tabId: number): Promise<string> {
   const captureRun = runId, captureGeneration = generation;
   const tab = await monitoredTab(tabId);
@@ -247,6 +255,7 @@ async function start(tabId: number, scheduled?: ScheduledSession, scheduleGuard?
     providerProtocol = health.acceptsClientKeys === true;
     state = { ...state, running: true, tabId, mode: scheduled?.mode ?? settings.mode, pending: null,
       backgroundMode, scheduleId: scheduled?.id, endsAt: scheduled?.endsAt,
+      submitBestGuess: settings.submitBestGuess,
       connectionMode: health.connectionMode, bridgeMode: health.demo ? 'demo' : health.provider ?? settings.provider,
       model: health.connectionMode === 'hosted' ? health.model : settings.model };
     const expectedRun = runId, startedGeneration = generation;
@@ -334,8 +343,13 @@ async function solve(observation: Observation, occurrence: number, documentKey: 
   if (ledger.has(key)) {
     const cached = answerCache[key];
     if (cached) {
-      await update(cached.answer.needsReview ? 'review' : 'suggestion', 'Restored the answer for this question without another AI request.', { pending: cached });
-      if (!cached.answer.needsReview && cached.question.application !== 'preview' && state.mode === 'auto' && isCurrent(expectedRun, expectedGeneration)) await applyPending();
+      const guess = bestGuess(cached.question, cached.answer);
+      const restored = guess ? { ...cached, answer: guess } : cached;
+      if (guess) answerCache[key] = restored;
+      await update(restored.answer.needsReview ? 'review' : 'suggestion', guess
+        ? 'The AI requested review. Submitting its best complete answer because best-guess submission is enabled.'
+        : 'Restored the answer for this question without another AI request.', { pending: restored });
+      if (!restored.answer.needsReview && restored.question.application !== 'preview' && state.mode === 'auto' && isCurrent(expectedRun, expectedGeneration)) await applyPending();
     } else await update('review', 'This question was already requested or submitted. Waiting for the next question to avoid a duplicate.');
     return;
   }
@@ -351,7 +365,15 @@ async function solve(observation: Observation, occurrence: number, documentKey: 
     if (question.imageKeys.length && settings.connectionMode !== 'demo') {
       if (!settings.captureImages) throw new Error('This question needs its image. Enable image capture in Settings.');
       if (!observation.rect) throw new Error('Could not locate all question images. Review this question manually.');
-      screenshot = await capture(observation.rect, solvingTabId);
+      let expansion: { id?: string; rect?: CaptureRect } = {};
+      try {
+        expansion = await chrome.tabs.sendMessage(solvingTabId, { type: 'PREPARE_IMAGE_CAPTURE', runId: expectedRun,
+          documentKey, occurrence, fingerprint: fp }).catch(() => ({}));
+        const screenshotRect = expansion.rect ?? observation.rect;
+        screenshot = await capture(screenshotRect, solvingTabId);
+      } finally {
+        if (expansion.id) await chrome.tabs.sendMessage(solvingTabId, { type: 'RESTORE_IMAGE_CAPTURE', id: expansion.id }).catch(() => undefined);
+      }
     }
     const latest = await readCurrent();
     if (!isCurrent(expectedRun, expectedGeneration) || latest.documentKey !== documentKey || latest.occurrence !== occurrence
@@ -386,9 +408,17 @@ async function solve(observation: Observation, occurrence: number, documentKey: 
     if (response.demo && question.source !== 'practice') throw new Error('A demo answer cannot be used on Wooclap.');
     state.lastResponse = { connectionMode: transport, provider: response.demo ? undefined : response.provider ?? provider, model: response.model, usage: response.usage, elapsedMs: Date.now() - requestStarted, demo: response.demo };
     const issue = validateAnswer(question, response.answer);
-    const pending: PendingAnswer = { question, answer: response.answer, fingerprint: fp, occurrence, demo: response.demo,
+    let pending: PendingAnswer = { question, answer: response.answer, fingerprint: fp, occurrence, demo: response.demo,
       ...(observation.inputSignature !== undefined ? { inputSignature: observation.inputSignature } : {}) };
     if (issue) {
+      const guess = bestGuess(question, response.answer);
+      if (guess) {
+        pending = { ...pending, answer: guess };
+        answerCache[key] = pending;
+        await update('suggestion', 'The AI requested review. Submitting its best complete answer because best-guess submission is enabled.', { pending });
+        if (question.application !== 'preview' && isCurrent(expectedRun, expectedGeneration)) await applyPending();
+        return;
+      }
       if (response.answer.needsReview) answerCache[key] = pending;
       await update('review', issue, { pending: response.answer.needsReview ? pending : null });
       return;

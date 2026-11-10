@@ -80,6 +80,7 @@ export interface Settings {
   bridgeToken: string;
   model: string;
   mode: 'suggest' | 'auto';
+  submitBestGuess: boolean;
   requestLimit: number;
   captureImages: boolean;
   backgroundMode: boolean;
@@ -109,6 +110,7 @@ export interface SessionState {
   backgroundMode?: boolean;
   scheduleId?: string;
   endsAt?: number;
+  submitBestGuess?: boolean;
   running: boolean;
   tabId: number | null;
   phase: 'idle' | 'waiting' | 'solving' | 'suggestion' | 'submitting' | 'submitted' | 'review' | 'error' | 'paused';
@@ -125,7 +127,7 @@ export interface SessionState {
 export const BRIDGE_URL = 'http://127.0.0.1:4318';
 export const PROTOCOL_VERSION = 2;
 export const DEFAULT_SETTINGS: Settings = {
-  connectionMode: 'direct', provider: 'nvidia', bridgeToken: '', model: PROVIDER_MODELS.nvidia, mode: 'suggest', requestLimit: 25,
+  connectionMode: 'direct', provider: 'nvidia', bridgeToken: '', model: PROVIDER_MODELS.nvidia, mode: 'suggest', submitBestGuess: false, requestLimit: 25,
   captureImages: true, backgroundMode: false,
   selectors: { question: '', choices: '', submit: '', confirmation: '', multiple: false, choiceClickSubmits: false }
 };

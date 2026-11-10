@@ -71,6 +71,7 @@ function updateControls(): void {
     element<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(id).disabled = busy || !initialized;
   }
   element<HTMLButtonElement>('forget-api-key').disabled = busy || !initialized || !credentials[provider()].configured;
+  input('submit-best-guess').disabled = busy || !initialized || !input('mode-auto').checked;
 }
 function renderCredentials(): void {
   const name = PROVIDER_LABELS[provider()];
@@ -100,6 +101,7 @@ function populate(settings: Settings): void {
   input('model').value = settings.model;
   input('mode-auto').checked = settings.mode === 'auto';
   input('mode-suggest').checked = settings.mode === 'suggest';
+  input('submit-best-guess').checked = settings.submitBestGuess === true;
   input('request-limit').value = String(settings.requestLimit);
   input('capture-images').checked = settings.captureImages;
   input('background-mode').checked = settings.backgroundMode === true;
@@ -117,6 +119,7 @@ function readSettings(): Settings {
     connectionMode: connectionMode(), bridgeToken: input('bridge-token').value.trim(), provider: provider(),
     model: input('model').value.trim() || (connectionMode() === 'demo' ? PROVIDER_MODELS[provider()] : ''),
     mode: input('mode-auto').checked ? 'auto' : 'suggest',
+    submitBestGuess: input('submit-best-guess').checked,
     requestLimit: Number(input('request-limit').value), captureImages: input('capture-images').checked,
     backgroundMode: input('background-mode').checked,
     selectors: {

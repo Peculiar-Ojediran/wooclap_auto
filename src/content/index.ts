@@ -1,4 +1,4 @@
-import { observePage, selectAnswer, submitAnswer, hasSubmissionConfirmation } from './adapter';
+import { observePage, selectAnswer, submitAnswer, hasSubmissionConfirmation, expandableQuestionImage, expandedQuestionImageRect, type ExpandableQuestionImage } from './adapter';
 import { fingerprint, validateAnswer } from '../shared/core';
 import { DEFAULT_SETTINGS, type PendingAnswer, type SelectorConfig, type Observation } from '../shared/types';
 import { prepareStructured } from './structured';
@@ -30,6 +30,8 @@ function install(): void {
   let completedContributionType = '';
   let userRevision = 0;
   let scheduled: ReturnType<typeof setTimeout> | undefined;
+  let imageCaptureActive = false;
+  let activeImageExpansion: { id: string; runId: string; occurrence: number; candidate: ExpandableQuestionImage } | undefined;
 
   const send = async (message: object) => {
     const expectedRun = runId;
@@ -163,6 +165,55 @@ function install(): void {
     } finally { applying = false; schedule(100); }
   }
 
+  async function restoreImageExpansion(id: string): Promise<void> {
+    if (activeImageExpansion?.id !== id) return;
+    const expansion = activeImageExpansion;
+    activeImageExpansion = undefined;
+    imageCaptureActive = true;
+    try {
+      const src = expansion.candidate.image.currentSrc || expansion.candidate.image.src;
+      const expandedImage = Array.from(document.querySelectorAll('img')).find(image => image.isConnected
+        && (image.currentSrc || image.src) === src && image.getBoundingClientRect().width > expansion.candidate.image.getBoundingClientRect().width * 1.2);
+      const dialog = expandedImage?.closest('dialog, [role="dialog"], [aria-modal="true"]');
+      const close = dialog && Array.from(dialog.querySelectorAll<HTMLElement>('button, [role="button"]')).find(button =>
+        /\b(close|dismiss|exit|back)\b/i.test([button.getAttribute('aria-label'), button.getAttribute('title'), button.innerText].filter(Boolean).join(' ')));
+      if (close) close.click();
+      else if (expansion.candidate.trigger.isConnected) expansion.candidate.trigger.click();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await new Promise<void>(resolve => setTimeout(resolve, 180));
+    } finally {
+      imageCaptureActive = false;
+      schedule(100);
+    }
+  }
+
+  async function prepareImageExpansion(message: any): Promise<object> {
+    if (!runId || message.runId !== runId || message.documentKey !== documentKey || message.occurrence !== occurrence
+      || expired() || activeImageExpansion) return { ok: true, expanded: false };
+    const current = inspect();
+    if (!current.question || fingerprint(current.question) !== message.fingerprint) return { ok: true, expanded: false };
+    const candidate = expandableQuestionImage(selectors);
+    if (!candidate || fingerprint(candidate.question) !== message.fingerprint) return { ok: true, expanded: false };
+    const id = crypto.randomUUID();
+    activeImageExpansion = { id, runId, occurrence, candidate };
+    imageCaptureActive = true;
+    try {
+      candidate.trigger.click();
+      let rect: ReturnType<typeof expandedQuestionImageRect> = null;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        if (runId !== message.runId || expired() || occurrence !== message.occurrence) break;
+        rect = expandedQuestionImageRect(candidate);
+        if (rect) break;
+      }
+      if (!rect) { await restoreImageExpansion(id); return { ok: true, expanded: false }; }
+      return { ok: true, expanded: true, id, rect };
+    } catch (error) {
+      await restoreImageExpansion(id);
+      throw error;
+    }
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.id !== chrome.runtime.id) return;
     if (message.type === 'MONITOR_START') {
@@ -178,6 +229,12 @@ function install(): void {
       runId = null;
       backgroundMode = false;
       reply({ ok: true });
+    } else if (message.type === 'PREPARE_IMAGE_CAPTURE') {
+      void prepareImageExpansion(message).then(reply).catch(error => reply({ ok: false, error: error instanceof Error ? error.message : 'Could not expand the question image.' }));
+      return true;
+    } else if (message.type === 'RESTORE_IMAGE_CAPTURE') {
+      void restoreImageExpansion(message.id).then(() => reply({ ok: true })).catch(() => reply({ ok: false }));
+      return true;
     } else if (message.type === 'READ_CURRENT') {
       reply({ ok: true, observation: inspect(), occurrence, documentKey, runId });
     } else if (message.type === 'APPLY_ANSWER') {
@@ -186,7 +243,7 @@ function install(): void {
       return true;
     }
   });
-  new MutationObserver(() => schedule()).observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
+  new MutationObserver(() => { if (!imageCaptureActive) schedule(); }).observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
   // Native checkbox/radio activation can emit trusted input/change events even
   // when initiated by our .click(). Track human intent instead; rendered values
   // are checked separately. beforeinput also covers paste and text insertion.

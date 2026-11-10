@@ -10,6 +10,7 @@
     bridgeToken: "",
     model: PROVIDER_MODELS.nvidia,
     mode: "suggest",
+    submitBestGuess: false,
     requestLimit: 25,
     captureImages: true,
     backgroundMode: false,

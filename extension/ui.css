@@ -34,3 +34,6 @@ html:has(.options-body){scroll-padding-bottom:110px}
 @media(max-width:600px){.schedule-fields{grid-template-columns:1fr;gap:16px}.schedule-item{padding:14px}.schedule-actions{align-items:flex-start;flex-direction:column}.schedule-actions .connection-status{flex-basis:auto}}
 
 .schedule-cancel + .schedule-remove { margin-left: 8px; }
+.best-guess-option { border: 1px solid var(--line); border-radius: 10px; padding: 13px 14px; background: #fafbfe; }
+.best-guess-option:has(input:checked) { border-color: #dfb36f; background: #fffaf0; }
+.best-guess-option input:disabled { cursor: not-allowed; }

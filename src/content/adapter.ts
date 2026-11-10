@@ -8,6 +8,12 @@ import { isRemaining, snapshotRemaining, applyRemaining, verifyRemaining, submit
 export { eventKeyForUrl } from './wooclap.js';
 
 type Extracted = { question: Question; scope: Element; controls: Map<string, HTMLElement>; rect: CaptureRect };
+export interface ExpandableQuestionImage {
+  question: Question;
+  scope: Element;
+  image: HTMLImageElement;
+  trigger: HTMLElement;
+}
 const lastSelection = new WeakMap<Document, { question: Question; answer: Answer }>();
 const structuredKind = (question: Question) => ['numeric', 'text', 'fields', 'matching'].includes(question.kind ?? '');
 const advancedKind = (question: Question) => ['rating', 'allocation', 'categorized', 'point', 'placements', 'scenario'].includes(question.kind ?? '');
@@ -87,6 +93,17 @@ function accessibleLabel(element: Element): string {
 function disabled(element: HTMLElement): boolean {
   return element.matches(':disabled') || element.getAttribute('aria-disabled') === 'true'
     || Boolean(element.closest('[inert], [aria-disabled="true"]'));
+}
+
+function pixelVisible(element: Element): boolean {
+  const view = element.ownerDocument.defaultView;
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    if (node.hasAttribute('hidden')) return false;
+    const style = view?.getComputedStyle(node);
+    if (style?.display === 'none' || style?.visibility === 'hidden' || style?.visibility === 'collapse' || style?.opacity === '0') return false;
+  }
+  const rect = element.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
 }
 
 function selected(element: HTMLElement): boolean {
@@ -204,6 +221,62 @@ function extract(config: SelectorConfig, doc: Document): Extracted | Observation
     text, choices, multiple, imageKeys };
   const labels = controls.flatMap(control => control.tagName === 'INPUT' ? Array.from((control as HTMLInputElement).labels ?? []) : []);
   return { question, scope, controls: choiceMap, rect: bounds([scope, ...controls, ...labels, ...images], doc) };
+}
+
+/** Find only an explicit image enlargement control; never click the image itself
+ * because image-based Wooclap questions use image clicks as participant input. */
+export function expandableQuestionImage(config: SelectorConfig, doc: Document = document): ExpandableQuestionImage | null {
+  const result = extract(config, doc);
+  if ('state' in result || !result.question.imageKeys.length) return null;
+  const allImages = Array.from(result.scope.querySelectorAll('img')).filter(image => pixelVisible(image)
+    && image.getAttribute('role') !== 'presentation' && image.getAttribute('alt') !== ''
+    && !image.matches('[data-decorative], .icon, [data-icon], [class*="avatar"]'));
+  const candidates: ExpandableQuestionImage[] = [];
+  for (const image of allImages) {
+    const box = image.getBoundingClientRect();
+    if (!image.currentSrc && !image.src || box.width < 1 || box.height < 1) continue;
+    const related: HTMLElement[] = [];
+    let ancestor: Element | null = image.parentElement;
+    for (let depth = 0; ancestor && depth < 4 && result.scope.contains(ancestor); depth++, ancestor = ancestor.parentElement) {
+      if (ancestor.matches('button, [role="button"]') && !related.includes(ancestor as HTMLElement)) related.push(ancestor as HTMLElement);
+      for (const control of query(ancestor, 'button, [role="button"]') as HTMLElement[]) {
+        if (!related.includes(control)) related.push(control);
+      }
+    }
+    const matches = related.filter(control => {
+      if (disabled(control)) return false;
+      const accessible = compact([control.getAttribute('aria-label'), control.getAttribute('title'), control.innerText,
+        control.getAttribute('data-tooltip'), control.getAttribute('data-testid')].filter(Boolean).join(' '));
+      const iconClasses = [control.className, ...Array.from(control.querySelectorAll('[class]')).map(icon => icon.getAttribute('class') ?? '')].join(' ');
+      const explicitLabel = /\b(expand|enlarge|zoom|full[ -]?screen|maximi[sz]e|view (?:larger|full[ -]?size)|open (?:the )?(?:image|picture)(?: (?:larger|full[ -]?size))?)\b/i.test(accessible);
+      const explicitIcon = /(?:fa-expand|expand|zoom|maximize|arrows-(?:angle-)?expand|arrows-alt|arrows-out|fullscreen|enlarge|up-right-and-down-left)/i.test(iconClasses);
+      if (!explicitLabel && !explicitIcon) return false;
+      const controlBox = control.getBoundingClientRect();
+      return control.contains(image) || (controlBox.width > 0 && controlBox.height > 0
+        && controlBox.left <= box.right + 120 && controlBox.right >= box.left - 120
+        && controlBox.top <= box.bottom + 120 && controlBox.bottom >= box.top - 120);
+    });
+    for (const trigger of matches) candidates.push({ question: result.question, scope: result.scope, image, trigger });
+  }
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+/** After Wooclap opens its image viewer, use the enlarged copy in the screenshot. */
+export function expandedQuestionImageRect(candidate: ExpandableQuestionImage, doc: Document = document): CaptureRect | null {
+  const src = candidate.image.currentSrc || candidate.image.src;
+  const original = candidate.image.getBoundingClientRect();
+  const expanded = Array.from(doc.querySelectorAll('img')).filter(image => pixelVisible(image)
+    && (image.currentSrc || image.src) === src && image.complete && image.naturalWidth > 0)
+    .map(image => ({ image, box: image.getBoundingClientRect() }))
+    .filter(({ box }) => box.width > original.width * 1.2 && box.height > original.height * 1.2)
+    .sort((a, b) => b.box.width * b.box.height - a.box.width * a.box.height)[0];
+  if (!expanded) return null;
+  // The question text and choices are sent as structured text separately.
+  // Crop the expanded asset itself so a long answer list or offscreen question
+  // container cannot make an otherwise useful image screenshot fail bounds checks.
+  const rect = bounds([expanded.image], doc);
+  return rect.width > 0 && rect.height > 0 && rect.x >= 0 && rect.y >= 0
+    && rect.x + rect.width <= rect.viewportWidth + 1 && rect.y + rect.height <= rect.viewportHeight + 1 ? rect : null;
 }
 
 export function observePage(config: SelectorConfig, doc: Document = document): Observation {

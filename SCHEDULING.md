@@ -8,6 +8,10 @@ choose a start date/time in the displayed local time zone, and set a duration of
 **Review suggestions** to approve answers yourself. Add the schedule separately
 from saving other settings.
 
+You can enter just the event code (for example, `ABCDEF`) instead of a link. A
+code is converted to an `https://app.wooclap.com/CODE` participant URL before
+the scheduled tab opens.
+
 At the start time the extension opens a new, inactive tab and uses the connection,
 provider, model, screenshot preference, and request limit currently saved in Settings.
 The schedule's answer mode and background capture apply only to this session.

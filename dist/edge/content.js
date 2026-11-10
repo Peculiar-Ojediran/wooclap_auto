@@ -8,6 +8,7 @@
     bridgeToken: "",
     model: PROVIDER_MODELS.nvidia,
     mode: "suggest",
+    submitBestGuess: false,
     requestLimit: 25,
     captureImages: true,
     backgroundMode: false,
@@ -1913,6 +1914,16 @@ Choose using the supplied full scale descriptions. Any optional participant comm
   function disabled5(element) {
     return element.matches(":disabled") || element.getAttribute("aria-disabled") === "true" || Boolean(element.closest('[inert], [aria-disabled="true"]'));
   }
+  function pixelVisible(element) {
+    const view = element.ownerDocument.defaultView;
+    for (let node = element; node; node = node.parentElement) {
+      if (node.hasAttribute("hidden")) return false;
+      const style = view?.getComputedStyle(node);
+      if (style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse" || style?.opacity === "0") return false;
+    }
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
   function selected2(element) {
     if (element.tagName === "INPUT") return element.checked;
     return element.getAttribute("aria-checked") === "true" || element.getAttribute("aria-pressed") === "true" || element.getAttribute("data-selected") === "true";
@@ -2027,6 +2038,50 @@ Choose using the supplied full scale descriptions. Any optional participant comm
     };
     const labels = controls.flatMap((control) => control.tagName === "INPUT" ? Array.from(control.labels ?? []) : []);
     return { question, scope, controls: choiceMap, rect: bounds4([scope, ...controls, ...labels, ...images3], doc) };
+  }
+  function expandableQuestionImage(config, doc = document) {
+    const result = extract(config, doc);
+    if ("state" in result || !result.question.imageKeys.length) return null;
+    const allImages = Array.from(result.scope.querySelectorAll("img")).filter((image2) => pixelVisible(image2) && image2.getAttribute("role") !== "presentation" && image2.getAttribute("alt") !== "" && !image2.matches('[data-decorative], .icon, [data-icon], [class*="avatar"]'));
+    const candidates = [];
+    for (const image2 of allImages) {
+      const box = image2.getBoundingClientRect();
+      if (!image2.currentSrc && !image2.src || box.width < 1 || box.height < 1) continue;
+      const related = [];
+      let ancestor = image2.parentElement;
+      for (let depth = 0; ancestor && depth < 4 && result.scope.contains(ancestor); depth++, ancestor = ancestor.parentElement) {
+        if (ancestor.matches('button, [role="button"]') && !related.includes(ancestor)) related.push(ancestor);
+        for (const control of query7(ancestor, 'button, [role="button"]')) {
+          if (!related.includes(control)) related.push(control);
+        }
+      }
+      const matches = related.filter((control) => {
+        if (disabled5(control)) return false;
+        const accessible = compact6([
+          control.getAttribute("aria-label"),
+          control.getAttribute("title"),
+          control.innerText,
+          control.getAttribute("data-tooltip"),
+          control.getAttribute("data-testid")
+        ].filter(Boolean).join(" "));
+        const iconClasses = [control.className, ...Array.from(control.querySelectorAll("[class]")).map((icon) => icon.getAttribute("class") ?? "")].join(" ");
+        const explicitLabel = /\b(expand|enlarge|zoom|full[ -]?screen|maximi[sz]e|view (?:larger|full[ -]?size)|open (?:the )?(?:image|picture)(?: (?:larger|full[ -]?size))?)\b/i.test(accessible);
+        const explicitIcon = /(?:fa-expand|expand|zoom|maximize|arrows-(?:angle-)?expand|arrows-alt|arrows-out|fullscreen|enlarge|up-right-and-down-left)/i.test(iconClasses);
+        if (!explicitLabel && !explicitIcon) return false;
+        const controlBox = control.getBoundingClientRect();
+        return control.contains(image2) || controlBox.width > 0 && controlBox.height > 0 && controlBox.left <= box.right + 120 && controlBox.right >= box.left - 120 && controlBox.top <= box.bottom + 120 && controlBox.bottom >= box.top - 120;
+      });
+      for (const trigger of matches) candidates.push({ question: result.question, scope: result.scope, image: image2, trigger });
+    }
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+  function expandedQuestionImageRect(candidate, doc = document) {
+    const src = candidate.image.currentSrc || candidate.image.src;
+    const original = candidate.image.getBoundingClientRect();
+    const expanded = Array.from(doc.querySelectorAll("img")).filter((image2) => pixelVisible(image2) && (image2.currentSrc || image2.src) === src && image2.complete && image2.naturalWidth > 0).map((image2) => ({ image: image2, box: image2.getBoundingClientRect() })).filter(({ box }) => box.width > original.width * 1.2 && box.height > original.height * 1.2).sort((a, b) => b.box.width * b.box.height - a.box.width * a.box.height)[0];
+    if (!expanded) return null;
+    const rect = bounds4([expanded.image], doc);
+    return rect.width > 0 && rect.height > 0 && rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= rect.viewportWidth + 1 && rect.y + rect.height <= rect.viewportHeight + 1 ? rect : null;
   }
   function observePage(config, doc = document) {
     try {
@@ -2196,6 +2251,8 @@ Choose using the supplied full scale descriptions. Any optional participant comm
     let completedContributionType = "";
     let userRevision = 0;
     let scheduled;
+    let imageCaptureActive = false;
+    let activeImageExpansion;
     const send = async (message) => {
       const expectedRun = runId;
       try {
@@ -2330,6 +2387,53 @@ Choose using the supplied full scale descriptions. Any optional participant comm
         schedule(100);
       }
     }
+    async function restoreImageExpansion(id) {
+      if (activeImageExpansion?.id !== id) return;
+      const expansion = activeImageExpansion;
+      activeImageExpansion = void 0;
+      imageCaptureActive = true;
+      try {
+        const src = expansion.candidate.image.currentSrc || expansion.candidate.image.src;
+        const expandedImage = Array.from(document.querySelectorAll("img")).find((image2) => image2.isConnected && (image2.currentSrc || image2.src) === src && image2.getBoundingClientRect().width > expansion.candidate.image.getBoundingClientRect().width * 1.2);
+        const dialog = expandedImage?.closest('dialog, [role="dialog"], [aria-modal="true"]');
+        const close = dialog && Array.from(dialog.querySelectorAll('button, [role="button"]')).find((button) => /\b(close|dismiss|exit|back)\b/i.test([button.getAttribute("aria-label"), button.getAttribute("title"), button.innerText].filter(Boolean).join(" ")));
+        if (close) close.click();
+        else if (expansion.candidate.trigger.isConnected) expansion.candidate.trigger.click();
+        else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 180));
+      } finally {
+        imageCaptureActive = false;
+        schedule(100);
+      }
+    }
+    async function prepareImageExpansion(message) {
+      if (!runId || message.runId !== runId || message.documentKey !== documentKey || message.occurrence !== occurrence || expired() || activeImageExpansion) return { ok: true, expanded: false };
+      const current = inspect();
+      if (!current.question || fingerprint(current.question) !== message.fingerprint) return { ok: true, expanded: false };
+      const candidate2 = expandableQuestionImage(selectors);
+      if (!candidate2 || fingerprint(candidate2.question) !== message.fingerprint) return { ok: true, expanded: false };
+      const id = crypto.randomUUID();
+      activeImageExpansion = { id, runId, occurrence, candidate: candidate2 };
+      imageCaptureActive = true;
+      try {
+        candidate2.trigger.click();
+        let rect = null;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          if (runId !== message.runId || expired() || occurrence !== message.occurrence) break;
+          rect = expandedQuestionImageRect(candidate2);
+          if (rect) break;
+        }
+        if (!rect) {
+          await restoreImageExpansion(id);
+          return { ok: true, expanded: false };
+        }
+        return { ok: true, expanded: true, id, rect };
+      } catch (error) {
+        await restoreImageExpansion(id);
+        throw error;
+      }
+    }
     chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if (sender.id !== chrome.runtime.id) return;
       if (message.type === "MONITOR_START") {
@@ -2345,6 +2449,12 @@ Choose using the supplied full scale descriptions. Any optional participant comm
         runId = null;
         backgroundMode = false;
         reply({ ok: true });
+      } else if (message.type === "PREPARE_IMAGE_CAPTURE") {
+        void prepareImageExpansion(message).then(reply).catch((error) => reply({ ok: false, error: error instanceof Error ? error.message : "Could not expand the question image." }));
+        return true;
+      } else if (message.type === "RESTORE_IMAGE_CAPTURE") {
+        void restoreImageExpansion(message.id).then(() => reply({ ok: true })).catch(() => reply({ ok: false }));
+        return true;
       } else if (message.type === "READ_CURRENT") {
         reply({ ok: true, observation: inspect(), occurrence, documentKey, runId });
       } else if (message.type === "APPLY_ANSWER") {
@@ -2356,7 +2466,9 @@ Choose using the supplied full scale descriptions. Any optional participant comm
         return true;
       }
     });
-    new MutationObserver(() => schedule()).observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
+    new MutationObserver(() => {
+      if (!imageCaptureActive) schedule();
+    }).observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
     for (const eventName of ["beforeinput", "pointerdown", "keydown", "click", "paste", "cut", "drop"]) document.addEventListener(eventName, (event) => {
       if (event.isTrusted) userRevision += 1;
     }, true);

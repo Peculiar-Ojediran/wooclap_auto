@@ -10,6 +10,7 @@
     bridgeToken: "",
     model: PROVIDER_MODELS.nvidia,
     mode: "suggest",
+    submitBestGuess: false,
     requestLimit: 25,
     captureImages: true,
     backgroundMode: false,
@@ -60,17 +61,19 @@
 
   // src/shared/schedules.ts
   function scheduleUrl(value) {
-    if (typeof value !== "string" || value.length > 2048) throw new Error("Enter a Wooclap participant link.");
+    if (typeof value !== "string" || value.length > 2048) throw new Error("Enter a Wooclap event code or participant link.");
+    const entry = value.trim();
+    const address = /^[a-z\d_-]+$/i.test(entry) ? `https://app.wooclap.com/${entry}` : entry;
     let url;
     try {
-      url = new URL(value);
+      url = new URL(address);
     } catch {
-      throw new Error("Enter a full HTTPS Wooclap link.");
+      throw new Error("Enter an event code or a full HTTPS Wooclap participant link.");
     }
     if (url.protocol !== "https:" || url.username || url.password || url.port || !(url.hostname === "wooclap.com" || url.hostname.endsWith(".wooclap.com"))) {
-      throw new Error("Use an HTTPS link on wooclap.com without embedded credentials or a custom port.");
+      throw new Error("Use an event code or an HTTPS link on wooclap.com without embedded credentials or a custom port.");
     }
-    if (!eventKeyForUrl(url.href)) throw new Error("Use a Wooclap participant event link, such as https://app.wooclap.com/ABCDEF.");
+    if (!eventKeyForUrl(url.href)) throw new Error("Use a valid event code or participant link, such as ABCDEF or https://app.wooclap.com/ABCDEF.");
     return url.href;
   }
 
@@ -125,6 +128,7 @@
       element(id).disabled = busy || !initialized;
     }
     element("forget-api-key").disabled = busy || !initialized || !credentials[provider()].configured;
+    input("submit-best-guess").disabled = busy || !initialized || !input("mode-auto").checked;
   }
   function renderCredentials() {
     const name = PROVIDER_LABELS[provider()];
@@ -148,6 +152,7 @@
     input("model").value = settings.model;
     input("mode-auto").checked = settings.mode === "auto";
     input("mode-suggest").checked = settings.mode === "suggest";
+    input("submit-best-guess").checked = settings.submitBestGuess === true;
     input("request-limit").value = String(settings.requestLimit);
     input("capture-images").checked = settings.captureImages;
     input("background-mode").checked = settings.backgroundMode === true;
@@ -166,6 +171,7 @@
       provider: provider(),
       model: input("model").value.trim() || (connectionMode() === "demo" ? PROVIDER_MODELS[provider()] : ""),
       mode: input("mode-auto").checked ? "auto" : "suggest",
+      submitBestGuess: input("submit-best-guess").checked,
       requestLimit: Number(input("request-limit").value),
       captureImages: input("capture-images").checked,
       backgroundMode: input("background-mode").checked,

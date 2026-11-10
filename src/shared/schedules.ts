@@ -12,14 +12,16 @@ export interface ScheduledSession {
 }
 
 export function scheduleUrl(value: unknown): string {
-  if (typeof value !== 'string' || value.length > 2048) throw new Error('Enter a Wooclap participant link.');
+  if (typeof value !== 'string' || value.length > 2048) throw new Error('Enter a Wooclap event code or participant link.');
+  const entry = value.trim();
+  const address = /^[a-z\d_-]+$/i.test(entry) ? `https://app.wooclap.com/${entry}` : entry;
   let url: URL;
-  try { url = new URL(value); } catch { throw new Error('Enter a full HTTPS Wooclap link.'); }
+  try { url = new URL(address); } catch { throw new Error('Enter an event code or a full HTTPS Wooclap participant link.'); }
   if (url.protocol !== 'https:' || url.username || url.password || url.port
     || !(url.hostname === 'wooclap.com' || url.hostname.endsWith('.wooclap.com'))) {
-    throw new Error('Use an HTTPS link on wooclap.com without embedded credentials or a custom port.');
+    throw new Error('Use an event code or an HTTPS link on wooclap.com without embedded credentials or a custom port.');
   }
-  if (!eventKeyForUrl(url.href)) throw new Error('Use a Wooclap participant event link, such as https://app.wooclap.com/ABCDEF.');
+  if (!eventKeyForUrl(url.href)) throw new Error('Use a valid event code or participant link, such as ABCDEF or https://app.wooclap.com/ABCDEF.');
   return url.href;
 }
 
