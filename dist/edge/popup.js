@@ -213,6 +213,7 @@
   var latestResponseSequence = 0;
   var draftKey = "";
   var draftAnswer;
+  var selectedTabId;
   function updateApproval() {
     const pending = lastState?.pending;
     approveButton.disabled = busy || !pending || lastState?.phase !== "suggestion" || pending.question.application === "preview" || !draftAnswer || Boolean(validateAnswer(pending.question, draftAnswer));
@@ -304,7 +305,8 @@
   }
   async function send(message) {
     const sequence = ++requestSequence;
-    const response = await chrome.runtime.sendMessage(message);
+    const targeted = message.tabId !== void 0 || selectedTabId === void 0 ? message : { ...message, tabId: selectedTabId };
+    const response = await chrome.runtime.sendMessage(targeted);
     if (sequence < latestResponseSequence) return;
     latestResponseSequence = sequence;
     if (!response?.ok) throw new Error(response?.error || "The extension did not respond. Reload it from Edge\u2019s extensions page.");
@@ -327,7 +329,8 @@
   startButton.addEventListener("click", () => void action(async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tab?.id === void 0) throw new Error("Open a Wooclap tab or the practice page first.");
-    await send({ type: "START", tabId: tab.id });
+    selectedTabId = tab.id;
+    await send({ type: "START", tabId: selectedTabId });
   }));
   pauseButton.addEventListener("click", () => void action(() => send({ type: "PAUSE" })));
   approveButton.addEventListener("click", () => void action(() => send({
@@ -345,6 +348,8 @@
     if (polling || busy) return;
     polling = true;
     try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      selectedTabId = tab?.id;
       await send({ type: "GET_STATE" });
     } catch (error) {
       showError(error);

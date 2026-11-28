@@ -36,8 +36,9 @@ is left open. If cleanup fails, the cancelled entry remains so you can retry.
   is marked missed without opening a tab.
 - Plans persist across browser restarts. Session-only API keys do not; use a valid
   key or configured shared service at start time. Scheduling does not change key consent.
-- Overlapping plans are rejected. A session already running at the scheduled
-  start is left alone, and the schedule is marked failed.
+- Sessions can overlap, up to four active sessions total across manual and
+  scheduled runs. If all four slots are occupied at a scheduled start, that
+  schedule is marked failed instead of waiting for a slot.
 - Pausing, changing settings/keys, a navigation, or losing the debugger connection
   stops monitoring. The schedule does not silently restart it; its tab still has
   the original closing deadline.

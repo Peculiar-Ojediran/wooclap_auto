@@ -1,9 +1,12 @@
 import { newSchedule, scheduleUrl, sameScheduledEvent, type ScheduledSession } from './shared/schedules';
 
 export const SCHEDULE_ALARM_PREFIX = 'wooclap-schedule:';
+export const MAX_CONCURRENT_SESSIONS = 4;
 const active = (job: ScheduledSession) => job.status === 'starting' || job.status === 'running';
 interface Hooks {
   busy(): boolean;
+  /** Active manual sessions; scheduled sessions are counted by this scheduler. */
+  activeCount?(): number;
   guard?(): () => void;
   start(tabId: number, job: ScheduledSession, guard: () => void): Promise<void>;
   stop(tabId: number, detail: string): Promise<void>;
@@ -21,6 +24,7 @@ export class SessionScheduler {
   constructor(private hooks: Hooks, private api = chrome, private now = () => Date.now()) {}
   list(): ScheduledSession[] { return structuredClone(this.jobs.map(job => ({ ...job, hasTab: this.owned[job.id] !== undefined }))); }
   get starting(): boolean { return this.launches.size > 0 || this.jobs.some(job => job.status === 'starting'); }
+  get activeCount(): number { return this.jobs.filter(active).length; }
 
   private queue<T>(task: () => Promise<T>): Promise<T> {
     const next = this.operations.catch(() => undefined).then(task);
@@ -68,9 +72,6 @@ export class SessionScheduler {
   add(input: unknown): Promise<ScheduledSession[]> {
     return this.queue(async () => {
       const job = newSchedule(input, this.now(), crypto.randomUUID());
-      if (this.jobs.some(other => (other.status === 'pending' || active(other)) && job.startsAt < other.endsAt && job.endsAt > other.startsAt)) {
-        throw new Error('This time overlaps another scheduled session. Choose another time or cancel that session.');
-      }
       if (this.jobs.filter(other => other.status === 'pending' || active(other) || this.owned[other.id] !== undefined).length >= 20) {
         throw new Error('You can keep up to 20 upcoming or active schedules.');
       }
@@ -124,8 +125,10 @@ export class SessionScheduler {
           else if (active(job)) { job.status = 'completed'; job.detail = 'Scheduled duration ended.'; }
           await this.close(job);
         } else if (job.status === 'pending' && this.now() >= job.startsAt) {
-          if (this.hooks.busy() || this.starting) {
-            job.status = 'failed'; job.detail = 'Another session was in use at the start time. It was left unchanged.';
+          if (this.hooks.busy() || this.activeCount + (this.hooks.activeCount?.() ?? 0) >= MAX_CONCURRENT_SESSIONS) {
+            job.status = 'failed'; job.detail = this.hooks.busy()
+              ? 'A settings or credential change was in progress at the scheduled start.'
+              : `The limit of ${MAX_CONCURRENT_SESSIONS} simultaneous sessions was reached at the scheduled start.`;
           } else {
             job.status = 'starting'; job.detail = 'Opening the scheduled question tab…';
             const runtimeGuard = this.hooks.guard?.();

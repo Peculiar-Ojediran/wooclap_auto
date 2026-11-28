@@ -334,6 +334,7 @@
 
   // src/scheduler.ts
   var SCHEDULE_ALARM_PREFIX = "wooclap-schedule:";
+  var MAX_CONCURRENT_SESSIONS = 4;
   var active = (job) => job.status === "starting" || job.status === "running";
   var SessionScheduler = class {
     constructor(hooks, api = chrome, now = () => Date.now()) {
@@ -351,6 +352,9 @@
     }
     get starting() {
       return this.launches.size > 0 || this.jobs.some((job) => job.status === "starting");
+    }
+    get activeCount() {
+      return this.jobs.filter(active).length;
     }
     queue(task) {
       const next = this.operations.catch(() => void 0).then(task);
@@ -396,9 +400,6 @@
     add(input2) {
       return this.queue(async () => {
         const job = newSchedule(input2, this.now(), crypto.randomUUID());
-        if (this.jobs.some((other) => (other.status === "pending" || active(other)) && job.startsAt < other.endsAt && job.endsAt > other.startsAt)) {
-          throw new Error("This time overlaps another scheduled session. Choose another time or cancel that session.");
-        }
         if (this.jobs.filter((other) => other.status === "pending" || active(other) || this.owned[other.id] !== void 0).length >= 20) {
           throw new Error("You can keep up to 20 upcoming or active schedules.");
         }
@@ -461,9 +462,9 @@
             }
             await this.close(job);
           } else if (job.status === "pending" && this.now() >= job.startsAt) {
-            if (this.hooks.busy() || this.starting) {
+            if (this.hooks.busy() || this.activeCount + (this.hooks.activeCount?.() ?? 0) >= MAX_CONCURRENT_SESSIONS) {
               job.status = "failed";
-              job.detail = "Another session was in use at the start time. It was left unchanged.";
+              job.detail = this.hooks.busy() ? "A settings or credential change was in progress at the scheduled start." : `The limit of ${MAX_CONCURRENT_SESSIONS} simultaneous sessions was reached at the scheduled start.`;
             } else {
               job.status = "starting";
               job.detail = "Opening the scheduled question tab\u2026";
@@ -598,7 +599,8 @@
   }
 
   // src/background-tab.ts
-  var STORAGE_KEY = "backgroundTab";
+  var STORAGE_KEY = "backgroundTabs";
+  var LEGACY_STORAGE_KEY = "backgroundTab";
   function bounded(promise2, timeout, detail) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(detail)), timeout);
@@ -606,36 +608,46 @@
     });
   }
   var BackgroundTab = class {
-    protection = null;
-    connected = false;
+    protections = /* @__PURE__ */ new Map();
+    connected = /* @__PURE__ */ new Set();
     transition = Promise.resolve();
     queue(task) {
       const next = this.transition.catch(() => void 0).then(task);
       this.transition = next;
       return next;
     }
+    async save() {
+      await chrome.storage.session.set({ [STORAGE_KEY]: [...this.protections.values()] });
+      await chrome.storage.session.remove(LEGACY_STORAGE_KEY);
+    }
     owns(tabId) {
-      return this.connected && this.protection?.tabId === tabId;
+      return this.connected.has(tabId) && this.protections.has(tabId);
     }
     handleDetach(tabId) {
       if (!this.owns(tabId)) return false;
-      this.connected = false;
+      this.connected.delete(tabId);
       return true;
     }
     async recover() {
       return this.queue(async () => {
-        const saved = (await chrome.storage.session.get(STORAGE_KEY))[STORAGE_KEY];
-        if (saved && Number.isInteger(saved.tabId) && typeof saved.autoDiscardable === "boolean") {
-          this.protection = saved;
-          this.connected = true;
-          await this.cleanup();
-        } else await chrome.storage.session.remove(STORAGE_KEY);
+        const saved = await chrome.storage.session.get([STORAGE_KEY, LEGACY_STORAGE_KEY]);
+        const stored = Array.isArray(saved[STORAGE_KEY]) ? saved[STORAGE_KEY] : saved[LEGACY_STORAGE_KEY] && Number.isInteger(saved[LEGACY_STORAGE_KEY].tabId) ? [saved[LEGACY_STORAGE_KEY]] : [];
+        this.protections.clear();
+        this.connected.clear();
+        for (const protection of stored) {
+          if (Number.isInteger(protection?.tabId) && typeof protection.autoDiscardable === "boolean") {
+            this.protections.set(protection.tabId, protection);
+            this.connected.add(protection.tabId);
+          }
+        }
+        for (const tabId of [...this.protections.keys()]) await this.cleanup(tabId);
+        await this.save();
       });
     }
     acquire(tabId, assertActive) {
       return this.queue(async () => {
         assertActive();
-        await this.cleanup();
+        await this.cleanup(tabId);
         assertActive();
         if (!chrome.debugger || !await chrome.permissions.contains({ permissions: ["debugger"] })) {
           throw new Error("Background mode needs the updated extension debugger permission. Reload the extension in Edge.");
@@ -643,9 +655,9 @@
         assertActive();
         const tab = await chrome.tabs.get(tabId);
         assertActive();
-        this.protection = { tabId, autoDiscardable: tab.autoDiscardable };
+        this.protections.set(tabId, { tabId, autoDiscardable: tab.autoDiscardable });
         try {
-          await chrome.storage.session.set({ [STORAGE_KEY]: this.protection });
+          await this.save();
           assertActive();
           await chrome.tabs.update(tabId, { autoDiscardable: false });
           assertActive();
@@ -654,7 +666,7 @@
           } catch {
             throw new Error("Could not connect background mode. Close DevTools or another debugger on this tab, then press Start.");
           }
-          this.connected = true;
+          this.connected.add(tabId);
           assertActive();
           await bounded(
             chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }),
@@ -663,41 +675,40 @@
           );
           assertActive();
         } catch (error62) {
-          await this.cleanup();
+          await this.cleanup(tabId);
           throw error62;
         }
       });
     }
-    release() {
-      return this.queue(() => this.cleanup());
+    release(tabId) {
+      return this.queue(() => this.cleanup(tabId));
     }
-    async cleanup() {
-      const saved = this.protection;
+    async cleanup(tabId) {
+      const saved = this.protections.get(tabId);
       if (!saved) return;
-      const wasConnected = this.connected;
-      this.connected = false;
-      this.protection = null;
-      if (wasConnected) await chrome.debugger.detach({ tabId: saved.tabId }).catch(() => void 0);
+      const wasConnected = this.connected.delete(tabId);
+      this.protections.delete(tabId);
+      if (wasConnected) await chrome.debugger.detach({ tabId }).catch(() => void 0);
       try {
-        await chrome.tabs.update(saved.tabId, { autoDiscardable: saved.autoDiscardable });
+        await chrome.tabs.update(tabId, { autoDiscardable: saved.autoDiscardable });
       } catch {
-        const exists = await chrome.tabs.get(saved.tabId).catch(() => null);
+        const exists = await chrome.tabs.get(tabId).catch(() => null);
         if (exists) {
-          this.protection = saved;
+          this.protections.set(tabId, saved);
           throw new Error("Could not restore the monitored tab settings. Pause again before starting.");
         }
       }
-      await chrome.storage.session.remove(STORAGE_KEY);
+      await this.save();
     }
     async capture(tabId) {
       if (!this.owns(tabId)) throw new Error("The background connection ended. Press Start to reconnect.");
-      const original = this.protection;
+      const original = this.protections.get(tabId);
       const result = await bounded(chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", {
         format: "png",
         fromSurface: true,
         captureBeyondViewport: false
       }), 1e4, "Background image capture timed out. Monitoring stopped.");
-      if (!this.owns(tabId) || original !== this.protection) throw new Error("The background connection ended during image capture.");
+      if (!this.owns(tabId) || original !== this.protections.get(tabId)) throw new Error("The background connection ended during image capture.");
       if (typeof result?.data !== "string" || !result.data || result.data.length > 4e7) throw new Error("The background screenshot was empty or too large.");
       return `data:image/png;base64,${result.data}`;
     }
@@ -784,21 +795,21 @@
   };
 
   // node_modules/openai/internal/tslib.mjs
-  function __classPrivateFieldSet(receiver, state2, value, kind, f) {
+  function __classPrivateFieldSet(receiver, state, value, kind, f) {
     if (kind === "m")
       throw new TypeError("Private method is not writable");
     if (kind === "a" && !f)
       throw new TypeError("Private accessor was defined without a setter");
-    if (typeof state2 === "function" ? receiver !== state2 || !f : !state2.has(receiver))
+    if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver))
       throw new TypeError("Cannot write private member to an object whose class did not declare it");
-    return kind === "a" ? f.call(receiver, value) : f ? f.value = value : state2.set(receiver, value), value;
+    return kind === "a" ? f.call(receiver, value) : f ? f.value = value : state.set(receiver, value), value;
   }
-  function __classPrivateFieldGet(receiver, state2, kind, f) {
+  function __classPrivateFieldGet(receiver, state, kind, f) {
     if (kind === "a" && !f)
       throw new TypeError("Private accessor was defined without a getter");
-    if (typeof state2 === "function" ? receiver !== state2 || !f : !state2.has(receiver))
+    if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver))
       throw new TypeError("Cannot read private member from an object whose class did not declare it");
-    return kind === "m" ? f : kind === "a" ? f.call(receiver) : f ? f.value : state2.get(receiver);
+    return kind === "m" ? f : kind === "a" ? f.call(receiver) : f ? f.value : state.get(receiver);
   }
 
   // node_modules/openai/internal/utils/uuid.mjs
@@ -4030,11 +4041,11 @@ ${underline}`);
       __classPrivateFieldSet(this, _ChatCompletionStream_audioDoneChoiceIndexes, /* @__PURE__ */ new Set(), "f");
       __classPrivateFieldSet(this, _ChatCompletionStream_currentChatCompletionSnapshot, void 0, "f");
     }, _ChatCompletionStream_getChoiceEventState = function _ChatCompletionStream_getChoiceEventState2(choice) {
-      let state2 = __classPrivateFieldGet(this, _ChatCompletionStream_choiceEventStates, "f")[choice.index];
-      if (state2) {
-        return state2;
+      let state = __classPrivateFieldGet(this, _ChatCompletionStream_choiceEventStates, "f")[choice.index];
+      if (state) {
+        return state;
       }
-      state2 = {
+      state = {
         content_done: false,
         refusal_done: false,
         logprobs_content_done: false,
@@ -4042,8 +4053,8 @@ ${underline}`);
         done_tool_calls: /* @__PURE__ */ new Set(),
         current_tool_call_index: null
       };
-      __classPrivateFieldGet(this, _ChatCompletionStream_choiceEventStates, "f")[choice.index] = state2;
-      return state2;
+      __classPrivateFieldGet(this, _ChatCompletionStream_choiceEventStates, "f")[choice.index] = state;
+      return state;
     }, _ChatCompletionStream_addChunk = function _ChatCompletionStream_addChunk2(chunk) {
       if (this.ended)
         return;
@@ -4078,21 +4089,21 @@ ${underline}`);
             snapshot: choiceSnapshot.logprobs?.refusal ?? []
           });
         }
-        const state2 = __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_getChoiceEventState).call(this, choiceSnapshot);
+        const state = __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_getChoiceEventState).call(this, choiceSnapshot);
         if (choiceSnapshot.finish_reason) {
           __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_emitContentDoneEvents).call(this, choiceSnapshot);
-          if (state2.current_tool_call_index != null) {
-            __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_emitToolCallDoneEvent).call(this, choiceSnapshot, state2.current_tool_call_index);
+          if (state.current_tool_call_index != null) {
+            __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_emitToolCallDoneEvent).call(this, choiceSnapshot, state.current_tool_call_index);
           }
         }
         for (const toolCall of delta?.tool_calls ?? []) {
-          if (state2.current_tool_call_index !== toolCall.index) {
+          if (state.current_tool_call_index !== toolCall.index) {
             __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_emitContentDoneEvents).call(this, choiceSnapshot);
-            if (state2.current_tool_call_index != null) {
-              __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_emitToolCallDoneEvent).call(this, choiceSnapshot, state2.current_tool_call_index);
+            if (state.current_tool_call_index != null) {
+              __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_emitToolCallDoneEvent).call(this, choiceSnapshot, state.current_tool_call_index);
             }
           }
-          state2.current_tool_call_index = toolCall.index;
+          state.current_tool_call_index = toolCall.index;
         }
         for (const toolCallDelta of delta?.tool_calls ?? []) {
           const toolCallSnapshot = choiceSnapshot.message.tool_calls?.[toolCallDelta.index];
@@ -4113,8 +4124,8 @@ ${underline}`);
         }
       }
     }, _ChatCompletionStream_emitToolCallDoneEvent = function _ChatCompletionStream_emitToolCallDoneEvent2(choiceSnapshot, toolCallIndex) {
-      const state2 = __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_getChoiceEventState).call(this, choiceSnapshot);
-      if (state2.done_tool_calls.has(toolCallIndex)) {
+      const state = __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_getChoiceEventState).call(this, choiceSnapshot);
+      if (state.done_tool_calls.has(toolCallIndex)) {
         return;
       }
       const toolCallSnapshot = choiceSnapshot.message.tool_calls?.[toolCallIndex];
@@ -4136,25 +4147,25 @@ ${underline}`);
         assertNever(toolCallSnapshot.type);
       }
     }, _ChatCompletionStream_emitContentDoneEvents = function _ChatCompletionStream_emitContentDoneEvents2(choiceSnapshot) {
-      const state2 = __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_getChoiceEventState).call(this, choiceSnapshot);
-      if (choiceSnapshot.message.content && !state2.content_done) {
-        state2.content_done = true;
+      const state = __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_getChoiceEventState).call(this, choiceSnapshot);
+      if (choiceSnapshot.message.content && !state.content_done) {
+        state.content_done = true;
         const responseFormat = __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_getAutoParseableResponseFormat).call(this);
         this._emit("content.done", {
           content: choiceSnapshot.message.content,
           parsed: responseFormat ? responseFormat.$parseRaw(choiceSnapshot.message.content) : null
         });
       }
-      if (choiceSnapshot.message.refusal && !state2.refusal_done) {
-        state2.refusal_done = true;
+      if (choiceSnapshot.message.refusal && !state.refusal_done) {
+        state.refusal_done = true;
         this._emit("refusal.done", { refusal: choiceSnapshot.message.refusal });
       }
-      if (choiceSnapshot.logprobs?.content && !state2.logprobs_content_done) {
-        state2.logprobs_content_done = true;
+      if (choiceSnapshot.logprobs?.content && !state.logprobs_content_done) {
+        state.logprobs_content_done = true;
         this._emit("logprobs.content.done", { content: choiceSnapshot.logprobs.content });
       }
-      if (choiceSnapshot.logprobs?.refusal && !state2.logprobs_refusal_done) {
-        state2.logprobs_refusal_done = true;
+      if (choiceSnapshot.logprobs?.refusal && !state.logprobs_refusal_done) {
+        state.logprobs_refusal_done = true;
         this._emit("logprobs.refusal.done", { refusal: choiceSnapshot.logprobs.refusal });
       }
     }, _ChatCompletionStream_endRequest = function _ChatCompletionStream_endRequest2() {
@@ -7825,18 +7836,18 @@ ${str(snapshot)}`);
       const stream = new Stream(this[Symbol.asyncIterator].bind(this), this.controller);
       return stream.toReadableStream();
     }
-    static createToolAssistantStream(runId2, runs, params, options) {
+    static createToolAssistantStream(runId, runs, params, options) {
       const runner = new _a();
-      runner._run(() => runner._runToolAssistantStream(runId2, runs, params, {
+      runner._run(() => runner._runToolAssistantStream(runId, runs, params, {
         ...options,
         headers: { ...options?.headers, "X-Stainless-Helper-Method": "stream" }
       }));
       return runner;
     }
-    async _createToolAssistantStream(run, runId2, params, options) {
+    async _createToolAssistantStream(run, runId, params, options) {
       this._listenForAbort(options?.signal);
       const body = { ...params, stream: true };
-      const stream = await run.submitToolOutputs(runId2, body, {
+      const stream = await run.submitToolOutputs(runId, body, {
         ...options,
         signal: this.controller.signal
       });
@@ -7979,8 +7990,8 @@ ${str(snapshot)}`);
     async _runAssistantStream(threadId, runs, params, options) {
       return await this._createAssistantStream(runs, threadId, params, options);
     }
-    async _runToolAssistantStream(runId2, runs, params, options) {
-      return await this._createToolAssistantStream(runs, runId2, params, options);
+    async _runToolAssistantStream(runId, runs, params, options) {
+      return await this._createToolAssistantStream(runs, runId, params, options);
     }
   };
   _a = AssistantStream, _AssistantStream_addEvent = function _AssistantStream_addEvent2(event) {
@@ -8325,7 +8336,7 @@ ${str(snapshot)}`);
      * information on Run lifecycles can be found here:
      * https://platform.openai.com/docs/assistants/how-it-works/runs-and-run-steps
      */
-    async poll(runId2, params, options) {
+    async poll(runId, params, options) {
       const headers = buildHeaders([
         options?.headers,
         {
@@ -8334,7 +8345,7 @@ ${str(snapshot)}`);
         }
       ]);
       while (true) {
-        const { data: run, response } = await this.retrieve(runId2, params, {
+        const { data: run, response } = await this.retrieve(runId, params, {
           ...options,
           headers: { ...options?.headers, ...headers }
         }).withResponse();
@@ -8390,8 +8401,8 @@ ${str(snapshot)}`);
      * More information on Run lifecycles can be found here:
      * https://platform.openai.com/docs/assistants/how-it-works/runs-and-run-steps
      */
-    async submitToolOutputsAndPoll(runId2, params, options) {
-      const run = await this.submitToolOutputs(runId2, params, options);
+    async submitToolOutputsAndPoll(runId, params, options) {
+      const run = await this.submitToolOutputs(runId, params, options);
       return await this.poll(run.id, params, options);
     }
     /**
@@ -8399,8 +8410,8 @@ ${str(snapshot)}`);
      * state. More information on Run lifecycles can be found here:
      * https://platform.openai.com/docs/assistants/how-it-works/runs-and-run-steps
      */
-    submitToolOutputsStream(runId2, params, options) {
-      return AssistantStream.createToolAssistantStream(runId2, this._client.beta.threads.runs, params, options);
+    submitToolOutputsStream(runId, params, options) {
+      return AssistantStream.createToolAssistantStream(runId, this._client.beta.threads.runs, params, options);
     }
   };
   Runs.Steps = Steps;
@@ -16910,11 +16921,11 @@ ${content.join("\n")}
   function isRecursiveSchema(inst) {
     return isRecursive(inst, /* @__PURE__ */ new Set(), true) !== NONE;
   }
-  function bucketFor(state2, inst) {
-    let bucket = state2.buckets.get(inst);
+  function bucketFor(state, inst) {
+    let bucket = state.buckets.get(inst);
     if (!bucket) {
       bucket = /* @__PURE__ */ new WeakMap();
-      state2.buckets.set(inst, bucket);
+      state.buckets.set(inst, bucket);
     }
     return bucket;
   }
@@ -16972,16 +16983,16 @@ ${content.join("\n")}
           const input2 = payload.value;
           if (!isRef(input2))
             return base(payload, ctx);
-          let state2 = ctx[STATE];
-          if (!state2) {
-            state2 = { buckets: /* @__PURE__ */ new WeakMap(), backEdges: void 0 };
-            ctx[STATE] = state2;
+          let state = ctx[STATE];
+          if (!state) {
+            state = { buckets: /* @__PURE__ */ new WeakMap(), backEdges: void 0 };
+            ctx[STATE] = state;
           }
           let bucket;
           if (lastCtx === ctx) {
             bucket = lastBucket;
           } else {
-            bucket = bucketFor(state2, inst);
+            bucket = bucketFor(state, inst);
             lastCtx = ctx;
             lastBucket = bucket;
           }
@@ -16993,8 +17004,8 @@ ${content.join("\n")}
                 payload.issues.push(...cloneIssues(hit.issues));
             } else {
               payload.memo = true;
-              state2.backEdges ?? (state2.backEdges = /* @__PURE__ */ new WeakSet());
-              state2.backEdges.add(hit.value);
+              state.backEdges ?? (state.backEdges = /* @__PURE__ */ new WeakSet());
+              state.backEdges.add(hit.value);
             }
             return payload;
           }
@@ -38570,30 +38581,85 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 
   // src/background.ts
   var settings = DEFAULT_SETTINGS;
-  var state = { ...INITIAL_SESSION, log: [] };
-  var ledger = new QuestionLedger();
-  var answerCache = {};
-  var budgetDocument = "";
-  var runId = null;
-  var generation = 0;
+  var sessions = /* @__PURE__ */ new Map();
+  var lastTabId = null;
   var scheduleInterruption = 0;
-  var work = null;
-  var currentDocument = "";
-  var pendingKey = "";
-  var eventKey = "";
-  var submitting = false;
-  var startInProgress = false;
-  var startingTabId = null;
   var persistence = Promise.resolve();
   var backgroundTab = new BackgroundTab();
-  var stopping = Promise.resolve();
   var credentials = new CredentialVault(chrome.storage.session, chrome.storage.local);
   var credentialChanges = 0;
   var credentialMutation = Promise.resolve();
-  var providerProtocol = false;
   var directRequests = new DirectRequestGate();
+  function newRuntime(tabId, saved) {
+    const state = {
+      ...INITIAL_SESSION,
+      ...saved?.state ?? saved?.session ?? {},
+      tabId,
+      running: false,
+      pending: null,
+      log: [...(saved?.state ?? saved?.session)?.log ?? []]
+    };
+    if (state.lastResponse) state.lastResponse.connectionMode ??= "bridge";
+    if (state.lastResponse && !state.lastResponse.demo && !state.lastResponse.provider) {
+      state.lastResponse.provider = state.bridgeMode === "anthropic" ? "anthropic" : "openai";
+    }
+    if ((saved?.state ?? saved?.session)?.running) {
+      state.phase = "paused";
+      state.detail = "The background service restarted. Press Start to resume; previous requests will not be repeated.";
+    }
+    const answerCache = saved?.answerCache && typeof saved.answerCache === "object" ? saved.answerCache : {};
+    for (const [key, pending] of Object.entries(answerCache)) {
+      try {
+        if (validateAnswerPayload(pending.question, pending.answer)) delete answerCache[key];
+      } catch {
+        delete answerCache[key];
+      }
+    }
+    return {
+      state,
+      ledger: new QuestionLedger(saved?.ledger || []),
+      answerCache,
+      budgetDocument: typeof saved?.budgetDocument === "string" ? saved.budgetDocument : "",
+      runId: null,
+      generation: 0,
+      work: null,
+      currentDocument: "",
+      pendingKey: "",
+      eventKey: "",
+      submitting: false,
+      starting: false,
+      providerProtocol: false,
+      persistence: Promise.resolve(),
+      stopping: Promise.resolve()
+    };
+  }
+  function runtimeFor(tabId, create = false) {
+    if (!Number.isInteger(tabId)) return void 0;
+    let runtime = sessions.get(tabId);
+    if (!runtime && create) {
+      runtime = newRuntime(tabId);
+      sessions.set(tabId, runtime);
+    }
+    return runtime;
+  }
+  function stateFor(tabId) {
+    if (Number.isInteger(tabId)) return sessions.get(tabId)?.state ?? { ...INITIAL_SESSION, tabId, log: [] };
+    const runtime = runtimeFor(lastTabId);
+    return runtime?.state ?? { ...INITIAL_SESSION, log: [] };
+  }
+  function activeRuntimeCount(manualOnly = false) {
+    return [...sessions.values()].filter((runtime) => (runtime.starting || runtime.state.running) && (!manualOnly || !runtime.state.scheduleId)).length;
+  }
+  async function updateBadge() {
+    const active2 = [...sessions.values()].filter((runtime) => runtime.state.running);
+    const text = active2.length === 0 ? "" : active2.length === 1 ? active2[0].state.mode === "auto" ? "AUTO" : "ON" : String(active2.length);
+    await chrome.action.setBadgeText({ text });
+    await chrome.action.setBadgeBackgroundColor({ color: "#0f766e" });
+    if (chrome.action.setTitle) await chrome.action.setTitle({ title: active2.length > 1 ? `Wooclap Auto - ${active2.length} sessions running` : "Wooclap Auto" });
+  }
   var scheduler = new SessionScheduler({
-    busy: () => state.running || startInProgress || Boolean(credentialChanges),
+    busy: () => Boolean(credentialChanges),
+    activeCount: () => activeRuntimeCount(true),
     guard: () => {
       const expected = scheduleInterruption;
       return () => {
@@ -38602,10 +38668,11 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
     },
     start: (tabId, job, guard) => start(tabId, job, guard),
     stop: async (tabId, detail) => {
-      if (state.tabId === tabId && state.running || startingTabId === tabId) await pause(detail);
+      const runtime = runtimeFor(tabId);
+      if (runtime && (runtime.state.running || runtime.starting)) await pause(runtime, detail);
     }
   });
-  var backgroundEnabled = () => state.backgroundMode ?? settings.backgroundMode;
+  var backgroundEnabled = (runtime) => runtime.state.backgroundMode ?? settings.backgroundMode;
   var initialized = (async () => {
     await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
     await chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
@@ -38616,66 +38683,74 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       } catch {
       }
     }
-    const session = await chrome.storage.session.get(["session", "ledger", "answerCache", "budgetDocument", "directRequestTimes"]);
+    const session = await chrome.storage.session.get(["sessions", "activeTabId", "session", "ledger", "answerCache", "budgetDocument", "directRequestTimes"]);
     directRequests = new DirectRequestGate(session.directRequestTimes);
-    ledger = new QuestionLedger(session.ledger || []);
-    answerCache = session.answerCache || {};
-    for (const [key, pending] of Object.entries(answerCache)) {
-      try {
-        if (validateAnswerPayload(pending.question, pending.answer)) delete answerCache[key];
-      } catch {
-        delete answerCache[key];
+    if (session.sessions && typeof session.sessions === "object") {
+      for (const [key, saved2] of Object.entries(session.sessions)) {
+        const tabId = Number(key);
+        if (Number.isInteger(tabId) && tabId >= 0) sessions.set(tabId, newRuntime(tabId, saved2));
       }
+    } else if (session.session && typeof session.session.tabId === "number" && Number.isInteger(session.session.tabId)) {
+      const tabId = session.session.tabId;
+      sessions.set(tabId, newRuntime(tabId, {
+        state: session.session,
+        ledger: session.ledger,
+        answerCache: session.answerCache,
+        budgetDocument: session.budgetDocument
+      }));
     }
-    budgetDocument = session.budgetDocument || "";
-    if (session.session) {
-      state = { ...INITIAL_SESSION, ...session.session, running: false, pending: null };
-      state.connectionMode ??= "bridge";
-      if (state.lastResponse) state.lastResponse.connectionMode ??= "bridge";
-      if (state.lastResponse && !state.lastResponse.demo && !state.lastResponse.provider) {
-        state.lastResponse.provider = state.bridgeMode === "anthropic" ? "anthropic" : "openai";
-      }
-      if (session.session.running) {
-        state.phase = "paused";
-        state.detail = "The background service restarted. Press Start to resume; previous requests will not be repeated.";
-      }
-    }
+    lastTabId = Number.isInteger(session.activeTabId) && sessions.has(session.activeTabId) ? session.activeTabId : sessions.keys().next().value ?? null;
     await backgroundTab.recover();
     await scheduler.initialize();
   })();
   function persist() {
-    const snapshot = structuredClone({ session: state, ledger: ledger.serialize(), answerCache, budgetDocument, directRequestTimes: directRequests.serialize() });
+    const snapshots = Object.fromEntries([...sessions.entries()].map(([tabId, runtime]) => [tabId, {
+      state: runtime.state,
+      ledger: runtime.ledger.serialize(),
+      answerCache: runtime.answerCache,
+      budgetDocument: runtime.budgetDocument
+    }]));
+    const active2 = runtimeFor(lastTabId);
+    const snapshot = structuredClone({
+      sessions: snapshots,
+      activeTabId: lastTabId,
+      ...active2 ? { session: active2.state, ledger: active2.ledger.serialize(), answerCache: active2.answerCache, budgetDocument: active2.budgetDocument } : {},
+      directRequestTimes: directRequests.serialize()
+    });
     persistence = persistence.catch(() => void 0).then(() => chrome.storage.session.set(snapshot));
     return persistence;
   }
-  async function update(phase, detail, extra = {}) {
+  async function update(runtime, phase, detail, extra = {}) {
+    const state = runtime.state;
     const changed = state.phase !== phase || state.detail !== detail;
-    state = { ...state, ...extra, phase, detail };
-    if (changed) state.log = [{ time: Date.now(), message: detail }, ...state.log].slice(0, 20);
+    runtime.state = { ...state, ...extra, phase, detail };
+    if (changed) runtime.state.log = [{ time: Date.now(), message: detail }, ...state.log].slice(0, 20);
     await persist();
-    await chrome.action.setBadgeText({ text: state.running ? state.mode === "auto" ? "AUTO" : "ON" : "" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#0f766e" });
+    await updateBadge();
   }
-  function invalidate() {
-    generation += 1;
-    work?.abort();
-    work = null;
-    state.pending = null;
-    pendingKey = "";
+  function invalidate(runtime) {
+    runtime.generation += 1;
+    runtime.work?.abort();
+    runtime.work = null;
+    runtime.state.pending = null;
+    runtime.pendingKey = "";
   }
-  async function pause(detail = "Paused. Press Start when you are ready.") {
-    scheduleInterruption++;
-    void scheduler.stopped(startingTabId ?? state.tabId, detail).catch(() => void 0);
-    invalidate();
-    runId = null;
-    state.running = false;
-    const tabId = state.tabId;
-    stopping = Promise.all([
-      update("paused", detail),
+  async function pause(runtime, detail = "Paused. Press Start when you are ready.") {
+    const tabId = runtime.state.tabId;
+    void scheduler.stopped(tabId, detail).catch(() => void 0);
+    invalidate(runtime);
+    runtime.runId = null;
+    runtime.state.running = false;
+    runtime.stopping = Promise.all([
+      update(runtime, "paused", detail),
       tabId !== null ? chrome.tabs.sendMessage(tabId, { type: "MONITOR_STOP" }).catch(() => void 0) : Promise.resolve(),
-      backgroundTab.release()
+      tabId !== null ? backgroundTab.release(tabId) : Promise.resolve()
     ]).then(() => void 0);
-    await stopping;
+    await runtime.stopping;
+  }
+  async function pauseAll(detail) {
+    scheduleInterruption++;
+    await Promise.all([...sessions.values()].filter((runtime) => runtime.state.running || runtime.starting).map((runtime) => pause(runtime, detail)));
   }
   async function bridge(path2, body, signal) {
     if (!settings.bridgeToken) throw new Error("Add the local service pairing token in Settings first.");
@@ -38717,7 +38792,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
     if (!stored) return hostedHealth();
     return { ready: true, demo: false, model: settings.model, provider: settings.provider, connectionMode: "direct" };
   }
-  async function monitoredTab(tabId, requireForeground = !backgroundEnabled()) {
+  async function monitoredTab(tabId, requireForeground = true) {
     const tab = await chrome.tabs.get(tabId);
     if (!tab.url || !sourceForUrl(tab.url)) throw new Error("Open a Wooclap participant question or the local practice page.");
     if (tab.discarded) throw new Error("The monitored page was unloaded. Return to it and press Start.");
@@ -38726,38 +38801,39 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
     }
     return tab;
   }
-  async function readCurrent() {
-    if (state.tabId === null) throw new Error("No tab is selected.");
-    await monitoredTab(state.tabId);
-    if (backgroundEnabled() && !backgroundTab.owns(state.tabId)) throw new Error("The background connection ended. Press Start to reconnect.");
-    const result = await chrome.tabs.sendMessage(state.tabId, { type: "READ_CURRENT" });
+  async function readCurrent(runtime) {
+    const tabId = runtime.state.tabId;
+    if (tabId === null) throw new Error("No tab is selected.");
+    await monitoredTab(tabId, !backgroundEnabled(runtime));
+    if (backgroundEnabled(runtime) && !backgroundTab.owns(tabId)) throw new Error("The background connection ended. Press Start to reconnect.");
+    const result = await chrome.tabs.sendMessage(tabId, { type: "READ_CURRENT" });
     if (!result?.ok) throw new Error("Could not read the question. Refresh the page and press Start.");
     return result;
   }
-  function isCurrent(expectedRun, expectedGeneration) {
-    return state.running && runId === expectedRun && generation === expectedGeneration && (state.endsAt === void 0 || Date.now() < state.endsAt);
+  function isCurrent(runtime, expectedRun, expectedGeneration) {
+    return runtime.state.running && runtime.runId === expectedRun && runtime.generation === expectedGeneration && (runtime.state.endsAt === void 0 || Date.now() < runtime.state.endsAt);
   }
-  function bestGuess(question, answer) {
-    if (state.mode !== "auto" || !state.submitBestGuess || !answer.needsReview) return null;
+  function bestGuess(runtime, question, answer) {
+    if (runtime.state.mode !== "auto" || !runtime.state.submitBestGuess || !answer.needsReview) return null;
     const candidate = { ...answer, needsReview: false };
     return validateAnswerPayload(question, candidate) ? null : candidate;
   }
-  async function capture(rect, tabId) {
-    const captureRun = runId, captureGeneration = generation;
-    const tab = await monitoredTab(tabId);
-    if (!captureRun || !isCurrent(captureRun, captureGeneration)) throw new Error("Image capture was cancelled.");
+  async function capture(runtime, rect, tabId) {
+    const captureRun = runtime.runId, captureGeneration = runtime.generation;
+    const tab = await monitoredTab(tabId, !backgroundEnabled(runtime));
+    if (!captureRun || !isCurrent(runtime, captureRun, captureGeneration)) throw new Error("Image capture was cancelled.");
     const { x, y, width, height, viewportWidth, viewportHeight } = rect;
     if (![x, y, width, height, viewportWidth, viewportHeight].every(Number.isFinite) || x < 0 || y < 0 || width < 1 || height < 1 || x + width > viewportWidth + 1 || y + height > viewportHeight + 1) throw new Error("The entire question and its images must be visible. Adjust zoom or scroll, then restart.");
     let dataUrl;
-    if (backgroundEnabled()) {
+    if (backgroundEnabled(runtime)) {
       try {
         dataUrl = await backgroundTab.capture(tabId);
       } catch (error62) {
-        if (captureRun && isCurrent(captureRun, captureGeneration)) await pause(error62 instanceof Error ? error62.message : "Background capture failed.");
+        if (captureRun && isCurrent(runtime, captureRun, captureGeneration)) await pause(runtime, error62 instanceof Error ? error62.message : "Background capture failed.");
         throw error62;
       }
     } else dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-    await monitoredTab(tabId);
+    await monitoredTab(tabId, !backgroundEnabled(runtime));
     const encoded = dataUrl.slice(dataUrl.indexOf(",") + 1);
     const pixelBytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
     const bitmap = await createImageBitmap(new Blob([pixelBytes], { type: "image/png" }));
@@ -38778,17 +38854,25 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
   }
   async function start(tabId, scheduled, scheduleGuard) {
     if (credentialChanges) throw new Error("Wait for the API key change to finish before starting.");
-    if (startInProgress) throw new Error("A session is already starting.");
-    if (state.running) throw new Error("Pause the current session before starting another.");
-    startInProgress = true;
-    startingTabId = tabId;
-    const startGeneration = generation;
+    const runtime = runtimeFor(tabId, true);
+    if (runtime.starting) throw new Error("A session is already starting on this tab.");
+    if (runtime.state.running) throw new Error("This tab is already being monitored.");
+    scheduleGuard?.();
+    const occupied = scheduler.activeCount + activeRuntimeCount(true);
+    if (scheduled ? occupied > MAX_CONCURRENT_SESSIONS : occupied >= MAX_CONCURRENT_SESSIONS) {
+      throw new Error(`Up to ${MAX_CONCURRENT_SESSIONS} Wooclap sessions can run at once. Pause one session before starting another.`);
+    }
+    runtime.starting = true;
+    runtime.state.tabId = tabId;
+    runtime.state.scheduleId = scheduled?.id;
+    lastTabId = tabId;
+    const startGeneration = runtime.generation;
     const backgroundMode = scheduled ? true : settings.backgroundMode;
     try {
-      await stopping;
+      await runtime.stopping;
       const stillStarting = () => {
         scheduleGuard?.();
-        if (generation !== startGeneration) throw new Error("Starting was cancelled. Press Start when ready.");
+        if (runtime.generation !== startGeneration) throw new Error("Starting was cancelled. Press Start when ready.");
       };
       stillStarting();
       const tab = await monitoredTab(tabId, !backgroundMode);
@@ -38799,13 +38883,13 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       const latestTab = await monitoredTab(tabId, !backgroundMode);
       stillStarting();
       if (latestTab.url !== tab.url) throw new Error("The page changed while starting. Press Start on the new page.");
-      invalidate();
-      runId = crypto.randomUUID();
-      eventKey = "";
-      currentDocument = "";
-      providerProtocol = health.acceptsClientKeys === true;
-      state = {
-        ...state,
+      invalidate(runtime);
+      runtime.runId = crypto.randomUUID();
+      runtime.eventKey = "";
+      runtime.currentDocument = "";
+      runtime.providerProtocol = health.acceptsClientKeys === true;
+      runtime.state = {
+        ...runtime.state,
         running: true,
         tabId,
         mode: scheduled?.mode ?? settings.mode,
@@ -38818,16 +38902,16 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
         bridgeMode: health.demo ? "demo" : health.provider ?? settings.provider,
         model: health.connectionMode === "hosted" ? health.model : settings.model
       };
-      const expectedRun = runId, startedGeneration = generation;
+      const expectedRun = runtime.runId, startedGeneration = runtime.generation;
       const guard = () => {
         scheduleGuard?.();
-        if (!isCurrent(expectedRun, startedGeneration)) throw new Error("Starting was cancelled. Press Start when ready.");
+        if (!isCurrent(runtime, expectedRun, startedGeneration)) throw new Error("Starting was cancelled. Press Start when ready.");
       };
       if (backgroundMode) await backgroundTab.acquire(tabId, guard);
       guard();
-      await update("waiting", backgroundMode ? "Background mode is watching the selected tab. You can switch tabs or minimize Edge." : health.demo ? "Practice mode. Waiting for a supported question." : "Watching this tab for a supported question.");
+      await update(runtime, "waiting", backgroundMode ? "Background mode is watching this session. You can switch tabs or minimize Edge." : health.demo ? "Practice mode. Waiting for a supported question." : "Watching this tab for a supported question.");
       guard();
-      const message = { type: "MONITOR_START", runId, selectors: settings.selectors, backgroundMode, endsAt: scheduled?.endsAt };
+      const message = { type: "MONITOR_START", runId: runtime.runId, selectors: settings.selectors, backgroundMode, endsAt: scheduled?.endsAt };
       try {
         await chrome.tabs.sendMessage(tabId, message);
       } catch {
@@ -38838,25 +38922,26 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       }
       guard();
     } catch (error62) {
-      if (state.running) await pause("Could not start monitoring. Refresh the page and try again.");
+      if (runtime.state.running) await pause(runtime, "Could not start monitoring. Refresh the page and try again.");
       throw error62;
     } finally {
-      startInProgress = false;
-      startingTabId = null;
+      runtime.starting = false;
+      await persist();
+      await updateBadge();
     }
   }
-  async function applyPending() {
-    if (submitting) throw new Error("An answer is already being submitted.");
-    const pending = state.pending;
-    const expectedRun = runId;
-    const expectedGeneration = generation;
-    const submittedKey = pendingKey;
-    if (!pending || !expectedRun || !state.running) throw new Error("There is no current answer to submit.");
+  async function applyPending(runtime) {
+    if (runtime.submitting) throw new Error("An answer is already being submitted for this session.");
+    const pending = runtime.state.pending;
+    const expectedRun = runtime.runId;
+    const expectedGeneration = runtime.generation;
+    const submittedKey = runtime.pendingKey;
+    if (!pending || !expectedRun || !runtime.state.running) throw new Error("There is no current answer to submit.");
     if (pending.question.application === "preview") throw new Error("This question currently supports answer previews. Apply the answer on the page.");
-    submitting = true;
+    runtime.submitting = true;
     try {
-      const latest = await readCurrent();
-      if (!isCurrent(expectedRun, expectedGeneration) || latest.runId !== expectedRun || latest.documentKey !== currentDocument || latest.occurrence !== pending.occurrence || !latest.observation.question || fingerprint(latest.observation.question) !== pending.fingerprint) {
+      const latest = await readCurrent(runtime);
+      if (!isCurrent(runtime, expectedRun, expectedGeneration) || latest.runId !== expectedRun || latest.documentKey !== runtime.currentDocument || latest.occurrence !== pending.occurrence || !latest.observation.question || fingerprint(latest.observation.question) !== pending.fingerprint) {
         throw new Error("The question changed. The previous answer was discarded.");
       }
       const issue2 = validateAnswer(pending.question, pending.answer);
@@ -38864,74 +38949,74 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       if (pending.inputSignature !== void 0 && latest.observation.inputSignature !== pending.inputSignature) {
         throw new Error("The page inputs changed while the answer was being prepared. Your entries were left unchanged.");
       }
-      await update("submitting", "Selecting the answer and submitting once.");
-      if (!isCurrent(expectedRun, expectedGeneration)) return;
-      delete answerCache[submittedKey];
+      await update(runtime, "submitting", "Selecting the answer and submitting once.");
+      if (!isCurrent(runtime, expectedRun, expectedGeneration)) return;
+      delete runtime.answerCache[submittedKey];
       await persist();
-      if (!isCurrent(expectedRun, expectedGeneration)) return;
-      const result = await chrome.tabs.sendMessage(state.tabId, { type: "APPLY_ANSWER", runId: expectedRun, documentKey: currentDocument, pending });
-      if (!isCurrent(expectedRun, expectedGeneration)) return;
+      if (!isCurrent(runtime, expectedRun, expectedGeneration)) return;
+      const result = await chrome.tabs.sendMessage(runtime.state.tabId, { type: "APPLY_ANSWER", runId: expectedRun, documentKey: runtime.currentDocument, pending });
+      if (!isCurrent(runtime, expectedRun, expectedGeneration)) return;
       if (!result?.ok) throw new Error(result?.error || "Could not submit the answer.");
-      state.pending = null;
-      if (result.confirmed) await update("submitted", result.detail);
-      else await pause(result.detail);
+      runtime.state.pending = null;
+      if (result.confirmed) await update(runtime, "submitted", result.detail);
+      else await pause(runtime, result.detail);
     } catch (error62) {
-      if (isCurrent(expectedRun, expectedGeneration)) await pause(error62 instanceof Error ? error62.message : "Could not submit this answer.");
+      if (isCurrent(runtime, expectedRun, expectedGeneration)) await pause(runtime, error62 instanceof Error ? error62.message : "Could not submit this answer.");
     } finally {
-      submitting = false;
+      runtime.submitting = false;
     }
   }
-  async function solve(observation, occurrence, documentKey) {
+  async function solve(runtime, observation, occurrence, documentKey) {
     const question = observation.question;
-    if (!question || !runId || state.tabId === null) return;
-    const solvingTabId = state.tabId;
-    if (eventKey && question.eventKey !== eventKey) {
-      await pause("The event changed. Press Start to monitor the new event.");
+    if (!question || !runtime.runId || runtime.state.tabId === null) return;
+    const solvingTabId = runtime.state.tabId;
+    if (runtime.eventKey && question.eventKey !== runtime.eventKey) {
+      await pause(runtime, "The event changed. Press Start to monitor the new event.");
       return;
     }
-    eventKey = question.eventKey;
+    runtime.eventKey = question.eventKey;
     const fp = fingerprint(question);
-    const transport = state.connectionMode ?? settings.connectionMode;
-    const provider = state.bridgeMode && state.bridgeMode !== "demo" ? state.bridgeMode : settings.provider;
-    const model = state.model ?? settings.model;
+    const transport = runtime.state.connectionMode ?? settings.connectionMode;
+    const provider = runtime.state.bridgeMode && runtime.state.bridgeMode !== "demo" ? runtime.state.bridgeMode : settings.provider;
+    const model = runtime.state.model ?? settings.model;
     const key = JSON.stringify([
       ...transport === "bridge" ? [] : [transport],
-      state.bridgeMode,
-      state.bridgeMode === "demo" ? "local-demo" : model,
+      runtime.state.bridgeMode,
+      runtime.state.bridgeMode === "demo" ? "local-demo" : model,
       documentKey,
       occurrence,
       fp
     ]);
-    currentDocument = documentKey;
-    pendingKey = key;
-    const expectedRun = runId;
-    const expectedGeneration = generation;
-    if (budgetDocument !== documentKey) {
-      budgetDocument = documentKey;
-      state.requestCount = 0;
+    runtime.currentDocument = documentKey;
+    runtime.pendingKey = key;
+    const expectedRun = runtime.runId;
+    const expectedGeneration = runtime.generation;
+    if (runtime.budgetDocument !== documentKey) {
+      runtime.budgetDocument = documentKey;
+      runtime.state.requestCount = 0;
     }
-    if (ledger.has(key)) {
-      const cached2 = answerCache[key];
+    if (runtime.ledger.has(key)) {
+      const cached2 = runtime.answerCache[key];
       if (cached2) {
-        const guess = bestGuess(cached2.question, cached2.answer);
+        const guess = bestGuess(runtime, cached2.question, cached2.answer);
         const restored = guess ? { ...cached2, answer: guess } : cached2;
-        if (guess) answerCache[key] = restored;
-        await update(restored.answer.needsReview ? "review" : "suggestion", guess ? "The AI requested review. Submitting its best complete answer because best-guess submission is enabled." : "Restored the answer for this question without another AI request.", { pending: restored });
-        if (!restored.answer.needsReview && restored.question.application !== "preview" && state.mode === "auto" && isCurrent(expectedRun, expectedGeneration)) await applyPending();
-      } else await update("review", "This question was already requested or submitted. Waiting for the next question to avoid a duplicate.");
+        if (guess) runtime.answerCache[key] = restored;
+        await update(runtime, restored.answer.needsReview ? "review" : "suggestion", guess ? "The AI requested review. Submitting its best complete answer because best-guess submission is enabled." : "Restored the answer for this question without another AI request.", { pending: restored });
+        if (!restored.answer.needsReview && restored.question.application !== "preview" && runtime.state.mode === "auto" && isCurrent(runtime, expectedRun, expectedGeneration)) await applyPending(runtime);
+      } else await update(runtime, "review", "This question was already requested or submitted. Waiting for the next question to avoid a duplicate.");
       return;
     }
     const controller = new AbortController();
-    work = controller;
+    runtime.work = controller;
     let releaseRequest;
     try {
-      if (state.requestCount >= settings.requestLimit) {
-        await pause("The request limit was reached. Increase it in Settings to continue.");
+      if (runtime.state.requestCount >= settings.requestLimit) {
+        await pause(runtime, "The request limit was reached. Increase it in Settings to continue.");
         return;
       }
-      await monitoredTab(solvingTabId);
-      if (!isCurrent(expectedRun, expectedGeneration)) return;
-      if (backgroundEnabled() && !backgroundTab.owns(solvingTabId)) throw new Error("The background connection ended. Press Start to reconnect.");
+      await monitoredTab(solvingTabId, !backgroundEnabled(runtime));
+      if (!isCurrent(runtime, expectedRun, expectedGeneration)) return;
+      if (backgroundEnabled(runtime) && !backgroundTab.owns(solvingTabId)) throw new Error("The background connection ended. Press Start to reconnect.");
       let screenshot;
       if (question.imageKeys.length && settings.connectionMode !== "demo") {
         if (!settings.captureImages) throw new Error("This question needs its image. Enable image capture in Settings.");
@@ -38946,31 +39031,31 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
             fingerprint: fp
           }).catch(() => ({}));
           const screenshotRect = expansion.rect ?? observation.rect;
-          screenshot = await capture(screenshotRect, solvingTabId);
+          screenshot = await capture(runtime, screenshotRect, solvingTabId);
         } finally {
           if (expansion.id) await chrome.tabs.sendMessage(solvingTabId, { type: "RESTORE_IMAGE_CAPTURE", id: expansion.id }).catch(() => void 0);
         }
       }
-      const latest = await readCurrent();
-      if (!isCurrent(expectedRun, expectedGeneration) || latest.documentKey !== documentKey || latest.occurrence !== occurrence || !latest.observation.question || fingerprint(latest.observation.question) !== fp) return;
+      const latest = await readCurrent(runtime);
+      if (!isCurrent(runtime, expectedRun, expectedGeneration) || latest.documentKey !== documentKey || latest.occurrence !== occurrence || !latest.observation.question || fingerprint(latest.observation.question) !== fp) return;
       if (screenshot && JSON.stringify(latest.observation.rect) !== JSON.stringify(observation.rect)) throw new Error("The question moved during image capture. Keep the entire question visible and restart.");
-      const apiKey = state.bridgeMode === "demo" || transport === "hosted" ? void 0 : await credentials.read(provider);
-      if (!isCurrent(expectedRun, expectedGeneration)) return;
+      const apiKey = runtime.state.bridgeMode === "demo" || transport === "hosted" ? void 0 : await credentials.read(provider);
+      if (!isCurrent(runtime, expectedRun, expectedGeneration)) return;
       if (transport === "direct" || transport === "hosted") {
         if (transport === "direct" && !apiKey) throw new Error(`Add a ${PROVIDER_LABELS[provider]} API key in Settings.`);
         releaseRequest = directRequests.claim();
       }
-      if (!ledger.claim(key)) return;
-      state.requestCount += 1;
-      await update("solving", state.bridgeMode === "demo" ? "Preparing a local practice answer." : `Asking ${PROVIDER_LABELS[provider]} (${model})${transport === "hosted" ? " through the shared service" : ""} for an answer.`);
-      if (!isCurrent(expectedRun, expectedGeneration)) return;
+      if (!runtime.ledger.claim(key)) return;
+      runtime.state.requestCount += 1;
+      await update(runtime, "solving", runtime.state.bridgeMode === "demo" ? "Preparing a local practice answer." : `Asking ${PROVIDER_LABELS[provider]} (${model})${transport === "hosted" ? " through the shared service" : ""} for an answer.`);
+      if (!isCurrent(runtime, expectedRun, expectedGeneration)) return;
       const requestStarted = Date.now();
       const request = { protocolVersion: PROTOCOL_VERSION, question, model, ...screenshot ? { screenshot } : {} };
       let response;
       if (transport === "bridge") {
         response = await bridge("/solve", {
           ...request,
-          ...providerProtocol && state.bridgeMode !== "demo" ? { provider } : {},
+          ...runtime.providerProtocol && runtime.state.bridgeMode !== "demo" ? { provider } : {},
           ...apiKey ? { apiKey } : {}
         }, controller.signal);
       } else if (transport === "demo") response = await demoSolver(request, controller.signal);
@@ -38979,10 +39064,10 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
         const solver = provider === "nvidia" ? createNvidiaSolver(apiKey) : provider === "anthropic" ? createAnthropicSolver(apiKey, { allowBrowser: true }) : createOpenAISolver(apiKey, { allowBrowser: true });
         response = await solver({ ...request, provider }, controller.signal);
       }
-      if (!isCurrent(expectedRun, expectedGeneration)) return;
-      if (response.demo !== (state.bridgeMode === "demo") || response.provider && response.provider !== provider) throw new Error("The service returned an answer from a different provider. Restart the session.");
+      if (!isCurrent(runtime, expectedRun, expectedGeneration)) return;
+      if (response.demo !== (runtime.state.bridgeMode === "demo") || response.provider && response.provider !== provider) throw new Error("The service returned an answer from a different provider. Restart the session.");
       if (response.demo && question.source !== "practice") throw new Error("A demo answer cannot be used on Wooclap.");
-      state.lastResponse = { connectionMode: transport, provider: response.demo ? void 0 : response.provider ?? provider, model: response.model, usage: response.usage, elapsedMs: Date.now() - requestStarted, demo: response.demo };
+      runtime.state.lastResponse = { connectionMode: transport, provider: response.demo ? void 0 : response.provider ?? provider, model: response.model, usage: response.usage, elapsedMs: Date.now() - requestStarted, demo: response.demo };
       const issue2 = validateAnswer(question, response.answer);
       let pending = {
         question,
@@ -38993,58 +39078,59 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
         ...observation.inputSignature !== void 0 ? { inputSignature: observation.inputSignature } : {}
       };
       if (issue2) {
-        const guess = bestGuess(question, response.answer);
+        const guess = bestGuess(runtime, question, response.answer);
         if (guess) {
           pending = { ...pending, answer: guess };
-          answerCache[key] = pending;
-          await update("suggestion", "The AI requested review. Submitting its best complete answer because best-guess submission is enabled.", { pending });
-          if (question.application !== "preview" && isCurrent(expectedRun, expectedGeneration)) await applyPending();
+          runtime.answerCache[key] = pending;
+          await update(runtime, "suggestion", "The AI requested review. Submitting its best complete answer because best-guess submission is enabled.", { pending });
+          if (question.application !== "preview" && isCurrent(runtime, expectedRun, expectedGeneration)) await applyPending(runtime);
           return;
         }
-        if (response.answer.needsReview) answerCache[key] = pending;
-        await update("review", issue2, { pending: response.answer.needsReview ? pending : null });
+        if (response.answer.needsReview) runtime.answerCache[key] = pending;
+        await update(runtime, "review", issue2, { pending: response.answer.needsReview ? pending : null });
         return;
       }
-      answerCache[key] = pending;
-      await update("suggestion", question.application === "preview" ? "Answer preview ready. Apply it on the Wooclap page." : response.demo ? "Practice answer ready. Review it below." : "Answer ready. Review it below.", { pending });
-      if (question.application !== "preview" && state.mode === "auto" && isCurrent(expectedRun, expectedGeneration)) await applyPending();
+      runtime.answerCache[key] = pending;
+      await update(runtime, "suggestion", question.application === "preview" ? "Answer preview ready. Apply it on the Wooclap page." : response.demo ? "Practice answer ready. Review it below." : "Answer ready. Review it below.", { pending });
+      if (question.application !== "preview" && runtime.state.mode === "auto" && isCurrent(runtime, expectedRun, expectedGeneration)) await applyPending(runtime);
     } catch (error62) {
-      if (isCurrent(expectedRun, expectedGeneration)) await update("error", error62 instanceof Error ? error62.message : "The answer request failed.", { pending: null });
+      if (isCurrent(runtime, expectedRun, expectedGeneration)) await update(runtime, "error", error62 instanceof Error ? error62.message : "The answer request failed.", { pending: null });
     } finally {
       releaseRequest?.();
-      if (work === controller) work = null;
+      if (runtime.work === controller) runtime.work = null;
     }
   }
   async function handleContent(message, sender) {
-    if (!state.running || sender.tab?.id !== state.tabId || sender.frameId !== 0 || message.runId !== runId) return { ok: true, stop: true };
-    if (state.endsAt !== void 0 && Date.now() >= state.endsAt) {
-      await pause("Scheduled duration ended.");
+    const runtime = runtimeFor(sender.tab?.id);
+    if (!runtime || !runtime.state.running || sender.tab?.id !== runtime.state.tabId || sender.frameId !== 0 || message.runId !== runtime.runId) return { ok: true, stop: true };
+    if (runtime.state.endsAt !== void 0 && Date.now() >= runtime.state.endsAt) {
+      await pause(runtime, "Scheduled duration ended.");
       void scheduler.tick();
       return { ok: true, stop: true };
     }
     if (!sender.url || !sourceForUrl(sender.url)) return { ok: false, stop: true };
     if (message.type === "PAGE_DEPARTED") {
-      await pause("The monitored page was left. Press Start on the new page.");
+      await pause(runtime, "The monitored page was left. Press Start on the new page.");
       return { ok: true };
     }
     if (message.type === "TAB_HIDDEN") {
-      if (!backgroundEnabled()) await pause("The monitored tab became inactive. Return to it and press Start.");
+      if (!backgroundEnabled(runtime)) await pause(runtime, "The monitored tab became inactive. Return to it and press Start.");
       return { ok: true };
     }
     if (message.type === "CONTENT_DIRTY") {
-      if (!submitting) {
-        invalidate();
-        await update("waiting", "The page changed. Waiting for the question to settle.");
+      if (!runtime.submitting) {
+        invalidate(runtime);
+        await update(runtime, "waiting", "The page changed. Waiting for the question to settle.");
       }
       return { ok: true };
     }
-    if (message.type !== "OBSERVATION" || submitting) return { ok: true };
+    if (message.type !== "OBSERVATION" || runtime.submitting) return { ok: true };
     const observation = message.observation;
     if (observation.state === "question" && observation.question) {
-      void solve(observation, message.occurrence, message.documentKey);
+      void solve(runtime, observation, message.occurrence, message.documentKey);
     } else {
-      invalidate();
-      await update(observation.state === "submitted" ? "submitted" : observation.state === "unsupported" ? "review" : "waiting", observation.detail);
+      invalidate(runtime);
+      await update(runtime, observation.state === "submitted" ? "submitted" : observation.state === "unsupported" ? "review" : "waiting", observation.detail);
     }
     return { ok: true };
   }
@@ -39065,7 +39151,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       case "REMOVE_SCHEDULE":
         return { ok: true, schedules: await scheduler.remove(message.id) };
       case "GET_STATE":
-        return { ok: true, state, settings, credentials: await credentials.status() };
+        return { ok: true, state: stateFor(message.tabId), settings, credentials: await credentials.status() };
       case "CHECK_BRIDGE":
       case "CHECK_CONNECTION":
         return { ok: true, health: await connectionHealth() };
@@ -39073,8 +39159,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       case "CLEAR_API_KEY": {
         credentialChanges++;
         const mutation = credentialMutation.catch(() => void 0).then(async () => {
-          await pause("API key settings changed. Press Start to continue.");
-          answerCache = {};
+          await pauseAll("API key settings changed. Press Start to continue.");
+          for (const runtime of sessions.values()) runtime.answerCache = {};
           await persist();
           if (message.type === "SAVE_API_KEY") await credentials.save(message.provider, message.apiKey, message.remember, message.consent);
           else await credentials.clear(message.provider);
@@ -39089,39 +39175,46 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
       }
       case "SAVE_SETTINGS": {
         const next = normalizeSettings(message.settings);
-        if (state.running || startInProgress || scheduler.starting) await pause("Settings changed. Press Start to apply them.");
+        if (activeRuntimeCount() || scheduler.starting) await pauseAll("Settings changed. Press Start to apply them.");
         settings = next;
-        state.mode = settings.mode;
+        for (const runtime of sessions.values()) runtime.state.mode = settings.mode;
         await chrome.storage.local.set({ settings });
         await persist();
-        return { ok: true, state, settings };
+        return { ok: true, state: stateFor(message.tabId), settings };
       }
       case "START":
-        if (scheduler.starting) throw new Error("A scheduled session is starting. Cancel it first.");
         await start(message.tabId);
         break;
-      case "PAUSE":
-        await pause();
-        break;
-      case "APPROVE": {
-        if (message.answer !== void 0) {
-          const pending = state.pending;
-          if (!pending || state.phase !== "suggestion" || pending.answer.needsReview || message.fingerprint !== pending.fingerprint || message.occurrence !== pending.occurrence) throw new Error("The suggestion changed. Review the current answer.");
-          const issue2 = validateAnswer(pending.question, message.answer);
-          if (issue2) throw new Error(issue2);
-          state.pending = { ...pending, answer: message.answer };
-        }
-        await applyPending();
+      case "PAUSE": {
+        const runtime = runtimeFor(message.tabId ?? lastTabId);
+        if (!runtime) throw new Error("There is no session on this tab to pause.");
+        await pause(runtime);
         break;
       }
-      case "SKIP":
-        delete answerCache[pendingKey];
-        await update("waiting", "Suggestion skipped. Waiting for the next question.", { pending: null });
+      case "APPROVE": {
+        const runtime = runtimeFor(message.tabId ?? lastTabId);
+        if (!runtime) throw new Error("There is no session on this tab to approve.");
+        if (message.answer !== void 0) {
+          const pending = runtime.state.pending;
+          if (!pending || runtime.state.phase !== "suggestion" || pending.answer.needsReview || message.fingerprint !== pending.fingerprint || message.occurrence !== pending.occurrence) throw new Error("The suggestion changed. Review the current answer.");
+          const issue2 = validateAnswer(pending.question, message.answer);
+          if (issue2) throw new Error(issue2);
+          runtime.state.pending = { ...pending, answer: message.answer };
+        }
+        await applyPending(runtime);
         break;
+      }
+      case "SKIP": {
+        const runtime = runtimeFor(message.tabId ?? lastTabId);
+        if (!runtime) throw new Error("There is no session on this tab to skip.");
+        delete runtime.answerCache[runtime.pendingKey];
+        await update(runtime, "waiting", "Suggestion skipped. Waiting for the next question.", { pending: null });
+        break;
+      }
       default:
         throw new Error("Unknown extension command.");
     }
-    return { ok: true, state, settings };
+    return { ok: true, state: stateFor(message.tabId), settings };
   }
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     void handle(message, sender).then(reply).catch((error62) => reply({ ok: false, error: error62 instanceof Error ? error62.message : "Extension request failed." }));
@@ -39134,26 +39227,35 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
     void initialized.then(() => scheduler.tick()).catch(() => void 0);
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
-    void initialized.then(() => {
+    void initialized.then(async () => {
       void scheduler.removed(tabId);
-      if (state.tabId === tabId && state.running || startingTabId === tabId) return pause("The monitored tab was closed.");
+      const runtime = runtimeFor(tabId);
+      if (runtime && (runtime.state.running || runtime.starting)) await pause(runtime, "The monitored tab was closed.");
+      sessions.delete(tabId);
+      if (lastTabId === tabId) lastTabId = [...sessions.keys()].at(-1) ?? null;
+      await persist();
     });
   });
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.status === "loading" || change.discarded) void initialized.then(() => {
-      if (state.tabId === tabId && state.running || startingTabId === tabId) return pause("The page navigated or was unloaded. Press Start on the new question page.");
+      const runtime = runtimeFor(tabId);
+      if (runtime && (runtime.state.running || runtime.starting)) return pause(runtime, "The page navigated or was unloaded. Press Start on the new question page.");
     });
   });
   chrome.tabs.onActivated.addListener((info) => {
     void initialized.then(async () => {
-      if (!state.running || backgroundEnabled() || state.tabId === null || info.tabId === state.tabId) return;
-      const tab = await chrome.tabs.get(state.tabId).catch(() => null);
-      if (!tab || tab.windowId === info.windowId) await pause("The monitored tab became inactive. Return to it and press Start.");
+      for (const runtime of sessions.values()) {
+        const tabId = runtime.state.tabId;
+        if (!runtime.state.running || backgroundEnabled(runtime) || tabId === null || info.tabId === tabId) continue;
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (!tab || tab.windowId === info.windowId) await pause(runtime, "The monitored tab became inactive. Return to it and press Start.");
+      }
     });
   });
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId !== void 0 && backgroundTab.handleDetach(source.tabId)) {
-      void pause("The background connection was closed. Close DevTools if needed, then press Start to reconnect.");
+      const runtime = runtimeFor(source.tabId);
+      if (runtime) void pause(runtime, "The background connection was closed. Close DevTools if needed, then press Start to reconnect.");
     }
   });
 })();

@@ -23,6 +23,7 @@ let requestSequence = 0;
 let latestResponseSequence = 0;
 let draftKey = '';
 let draftAnswer: Answer | undefined;
+let selectedTabId: number | undefined;
 
 function updateApproval(): void {
   const pending = lastState?.pending;
@@ -125,7 +126,8 @@ function render(state: SessionState, settings: Settings): void {
 
 async function send(message: Record<string, unknown>): Promise<void> {
   const sequence = ++requestSequence;
-  const response = await chrome.runtime.sendMessage(message) as StateResponse;
+  const targeted = message.tabId !== undefined || selectedTabId === undefined ? message : { ...message, tabId: selectedTabId };
+  const response = await chrome.runtime.sendMessage(targeted) as StateResponse;
   // A poll that started before an action must not undo its newer result.
   if (sequence < latestResponseSequence) return;
   latestResponseSequence = sequence;
@@ -148,7 +150,8 @@ async function action(callback: () => Promise<void>): Promise<void> {
 startButton.addEventListener('click', () => void action(async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab?.id === undefined) throw new Error('Open a Wooclap tab or the practice page first.');
-  await send({ type: 'START', tabId: tab.id });
+  selectedTabId = tab.id;
+  await send({ type: 'START', tabId: selectedTabId });
 }));
 pauseButton.addEventListener('click', () => void action(() => send({ type: 'PAUSE' })));
 approveButton.addEventListener('click', () => void action(() => send({ type: 'APPROVE', answer: draftAnswer,
@@ -162,7 +165,11 @@ element('practice-button').addEventListener('click', () => void chrome.tabs.crea
 async function refresh(): Promise<void> {
   if (polling || busy) return;
   polling = true;
-  try { await send({ type: 'GET_STATE' }); } catch (error) { showError(error); }
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    selectedTabId = tab?.id;
+    await send({ type: 'GET_STATE' });
+  } catch (error) { showError(error); }
   finally { polling = false; }
 }
 void refresh();
